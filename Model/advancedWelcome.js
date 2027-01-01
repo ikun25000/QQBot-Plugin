@@ -1,4 +1,5 @@
 import advancedWelcomeStore from './advancedWelcomeStore.js'
+import { createWelcomeDelivery } from './welcomeDelivery.js'
 import groupInfoStore from './groupInfoStore.js'
 import { isKnownQQBotOpenid, UNKNOWN_OPENID } from './messageIdentity.js'
 
@@ -7,6 +8,16 @@ function limitButtonRows (rows) {
     .filter(row => Array.isArray(row) && row.length)
     .slice(0, 5)
     .map(row => row.slice(0, 2))
+}
+
+function createAdvancedWelcomeDelivery (options) {
+  const queue = createWelcomeDelivery(options)
+  return {
+    ...queue,
+    submit (selfId, group, event, send, isCurrent, scope) {
+      return queue.submit(selfId, group, event, () => advancedWelcomeStore.trackWelcomeAttempt(selfId, group, send, scope), isCurrent, scope)
+    }
+  }
 }
 
 function ensureAdvancedWelcomeConfig (config, selfId = '') {
@@ -41,7 +52,20 @@ function normalizeLimit (value, fallback = 0) {
 
 function formatLimit (value) { return Number(value) > 0 ? `${Number(value)}次` : '无限' }
 
-function formatLimitValue (value) { return Number(value) > 0 ? `${Number(value)}` : '无限' }
+function getAdvancedWelcomeQuotaLines (aw, item, scope) {
+  const used = advancedWelcomeStore.getSentWindowCounts(item.self_id, item.group_openid, Date.now(), scope, true)
+  const delivered = Number(advancedWelcomeStore.getDeliveryState(item.self_id, item.group_openid, scope)?.sent_count) || 0
+  const quota = (label, key) => {
+    const limit = aw[`${key}Limit`]
+    const remaining = limit > 0 ? `（剩余${Math.max(0, limit - used[key])}）` : ''
+    return `${label}${used[key]}/${formatLimit(limit)}${remaining}`
+  }
+  return [
+    `已送达 ${delivered} 次，待审核占用 ${used.total - delivered} 次`,
+    `额度: ${quota('总', 'total')} ${quota('天', 'day')} ${quota('周', 'week')}`,
+    `短期: ${quota('5时: ', 'hour5')} ${quota('1时: ', 'hour1')} ${quota('5分: ', 'min5')} ${quota('1分: ', 'min1')}`
+  ]
+}
 
 function getAdvancedWelcomeStatusText (item = {}) {
   const state = item.disabled ? '关闭' : '开启'
@@ -50,8 +74,16 @@ function getAdvancedWelcomeStatusText (item = {}) {
   return source ? `${state}（${source}）` : state
 }
 
-function getFullMessageStatusText (item = {}) {
-  if (item.full_message_active !== true) return '不可用'
+function fullMessageAvailable (item, selfId, groupOpenid, scope) {
+  if (item?.full_message_active !== true) return false
+  // Historical full-message counts survive changes to the group's receive mode.
+  // Keep using observed messages when the current mode is unknown.
+  const mode = typeof groupInfoStore !== 'undefined' && groupInfoStore.peekBotState?.(selfId, groupOpenid, scope)?.recv_msg_setting
+  return mode !== 'only_mention' && mode !== 'mention_and_context'
+}
+
+function getFullMessageStatusText (item, selfId, groupOpenid, scope) {
+  if (!fullMessageAvailable(item, selfId, groupOpenid, scope)) return '不可用'
   const count = Number(item.full_message_create_count) || 0
   return `可用${count > 0 ? `，已统计${count}次` : ''}`
 }
@@ -86,9 +118,9 @@ function replaceWelcomeVariables (text = '', context = {}) {
   return String(text || '').replace(/<@openid>/g, mention)
 }
 
-function getAdvancedWelcomeMenuMsg (config, selfId = '') {
+function getAdvancedWelcomeMenuMsg (config, selfId = '', scope = '') {
   const aw = ensureAdvancedWelcomeConfig(config, selfId)
-  const summary = advancedWelcomeStore.getSummary(selfId)
+  const summary = advancedWelcomeStore.getSummary(selfId, scope)
   const enabledGroups = aw.enabled && aw.markdown ? summary.enabledCandidates : 0
   const groupEvent = config.bots?.[selfId]?.groupEvent ?? config.groupEvent
   return [
@@ -135,7 +167,9 @@ function getAdvancedWelcomeMenuMsg (config, selfId = '') {
     '',
     `>累计欢迎下发: ${summary.sentTotal}`,
     '',
-    `>被投诉群聊: ${summary.complaintGroups}`,
+    `>当前被投诉群聊: ${summary.activeComplaintGroups}`,
+    '',
+    `>有投诉记录的群聊（含撤回）: ${summary.complaintGroups}`,
     '',
     '```text',
     '请先配置 Markdown，再按需配置按钮。平台禁止单发按钮，未配置Markdown时不能配置按钮。',
@@ -260,13 +294,15 @@ function getAdvancedWelcomeAutoCloseMenuMsg (config, selfId = '') {
     '',
     `>投诉自动关闭: ${aw.complaintAutoClose > 0 ? `${aw.complaintAutoClose}次` : '关闭'}`,
     '',
-    '><qqbot-cmd-input text="#QQBot高级群欢迎设置 投诉自动关闭 3" show="投诉关闭"/>',
+    '><qqbot-cmd-input text="#QQBot高级群欢迎设置 投诉自动关闭 3" show="投诉3次"/>',
+    '',
+    '><qqbot-cmd-input text="#QQBot高级群欢迎设置 投诉自动关闭 0" show="投诉关闭"/>',
     '',
     `>连续错误自动关闭: ${aw.errorAutoCloseEnabled ? `${aw.errorAutoClose}次` : '关闭'}`,
     '',
-    '><qqbot-cmd-input text="#QQBot高级群欢迎设置 单群错误自动关闭 50" show="错误关闭"/>',
+    '><qqbot-cmd-input text="#QQBot高级群欢迎设置 单群错误自动关闭 50" show="错误50次"/>',
     '',
-    '><qqbot-cmd-input text="#QQBot高级群欢迎设置 单群错误自动关闭 0" show="关闭错误自动"/>',
+    '><qqbot-cmd-input text="#QQBot高级群欢迎设置 单群错误自动关闭 0" show="错误关闭"/>',
     '',
     '```text',
     '投诉自动关闭为单群有效投诉人数达到阈值后关闭该群欢迎。',
@@ -284,18 +320,24 @@ function getAdvancedWelcomeAutoCloseMenuButtons () {
   ])
 }
 
-function getAdvancedWelcomeListMsg (config, selfId = '', type = 'all', page = 1, pageSize = 5) {
+function getAdvancedWelcomeListMsg (config, selfId = '', type = 'all', page = 1, pageSize = 5, scope = '') {
   const aw = ensureAdvancedWelcomeConfig(config, selfId)
-  let groups = advancedWelcomeStore.getGroups(selfId)
-  if (type === 'disabled') groups = groups.filter(item => item.disabled)
-  if (type === 'complaint') groups = groups.filter(item => Object.keys(item.complaints || {}).length || Object.keys(item.withdrawn_complaints || {}).length)
-  if (type === 'failed') groups = groups.filter(item => Number(item.failed_count) > 0 || item.last_failed_reason)
+  let groups = advancedWelcomeStore.getGroups(selfId, scope)
+  if (type === 'disabled') groups = groups.filter(item => advancedWelcomeStore.getGroupSwitch(item, scope)?.disabled)
+  if (type === 'complaint') groups = groups.filter(item => {
+    const { complaints, withdrawn_complaints } = advancedWelcomeStore.getComplaintState(item, scope)
+    return Object.keys(complaints || {}).length || Object.keys(withdrawn_complaints || {}).length
+  })
+  if (type === 'failed') groups = groups.filter(item => {
+    const delivery = advancedWelcomeStore.getDeliveryState(selfId, item.group_openid, scope)
+    return Number(delivery?.failed_count) > 0 || delivery?.last_failed_reason
+  })
   groups.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
   const total = groups.length
   const maxPage = Math.max(1, Math.ceil(total / pageSize))
   page = Math.max(1, Math.min(maxPage, Number(page) || 1))
   const list = groups.slice((page - 1) * pageSize, page * pageSize)
-  const summary = advancedWelcomeStore.getSummary(selfId)
+  const summary = advancedWelcomeStore.getSummary(selfId, scope)
   const titleMap = { all: '高级群欢迎查看', disabled: '高级群欢迎关闭群', complaint: '高级群欢迎投诉群', failed: '高级群欢迎错误群' }
   const lines = [
     `#[${selfId}] ${titleMap[type] || titleMap.all}`,
@@ -311,23 +353,25 @@ function getAdvancedWelcomeListMsg (config, selfId = '', type = 'all', page = 1,
   ]
   if (!list.length) lines.push('暂无记录')
   list.forEach((item, index) => {
-    const complaints = Object.keys(item.complaints || {}).length
-    const withdrawn = Object.keys(item.withdrawn_complaints || {}).length
-    const counts = advancedWelcomeStore.getSentWindowCounts(item.self_id, item.group_openid)
+    const complaintState = advancedWelcomeStore.getComplaintState(item, scope)
+    const complaints = Object.keys(complaintState.complaints || {}).length
+    const withdrawn = Object.keys(complaintState.withdrawn_complaints || {}).length
+    const delivery = advancedWelcomeStore.getDeliveryState(item.self_id, item.group_openid, scope)
+    const state = advancedWelcomeStore.getGroupSwitch(item, scope) || {}
     lines.push('```text')
     const groupName = groupInfoStore.getInfo(item.self_id, item.group_openid)?.group_name || ''
     lines.push(`${(page - 1) * pageSize + index + 1}. ${groupName ? `${groupName} ` : ''}${item.group_openid}`)
-    lines.push(`状态: ${getAdvancedWelcomeStatusText(item)}`)
-    lines.push(`额度: 总${counts.total}/${formatLimit(aw.totalLimit)} 天${counts.day}/${formatLimit(aw.dayLimit)} 周${counts.week}/${formatLimit(aw.weekLimit)}`)
-    lines.push(`短期: 5时: ${counts.hour5}/${formatLimitValue(aw.hour5Limit)} 1时: ${counts.hour1}/${formatLimitValue(aw.hour1Limit)} 5分: ${counts.min5}/${formatLimitValue(aw.min5Limit)} 1分: ${counts.min1}/${formatLimitValue(aw.min1Limit)}`)
-    lines.push(`加群/退群: ${item.join_count || 0}/${item.leave_count || 0}`)
-    lines.push(`全量群消息状态: ${getFullMessageStatusText(item)}`)
-    lines.push(`发送/失败: ${item.sent_count || 0}/${item.failed_count || 0}`)
-    lines.push(`连续错误: ${item.consecutive_failed_count || 0}`)
+    lines.push(`状态: ${getAdvancedWelcomeStatusText(state)}`)
+    lines.push(...getAdvancedWelcomeQuotaLines(aw, item, scope))
+    const { joined, left } = advancedWelcomeStore.getMemberCounts(item, scope)
+    lines.push(`加群/退群: ${joined}/${left}`)
+    lines.push(`全量群消息状态: ${getFullMessageStatusText(delivery, item.self_id, item.group_openid, scope)}`)
+    lines.push(`发送/失败: ${delivery?.sent_count || 0}/${delivery?.failed_count || 0}`)
+    lines.push(`连续错误: ${delivery?.consecutive_failed_count || 0}`)
     lines.push(`投诉/撤回: ${complaints}/${withdrawn}`)
-    lines.push(`最近失败: ${item.last_failed_reason || '-'}`)
+    lines.push(`最近失败: ${delivery?.last_failed_reason || '-'}`)
     lines.push('```')
-    lines.push(`><qqbot-cmd-input text="#QQBot高级群欢迎${item.disabled ? '开启' : '关闭'} ${item.group_openid}" show="${item.disabled ? '开启' : '关闭'}此群"/>`)
+    lines.push(`><qqbot-cmd-input text="#QQBot高级群欢迎${state.disabled ? '开启' : '关闭'} ${item.group_openid}" show="${state.disabled ? '开启' : '关闭'}此群"/>`)
     lines.push(`><qqbot-cmd-input text="#QQBot高级群欢迎查看详情 ${item.group_openid}" show="查看详情"/>`)
     if (index < list.length - 1) lines.push('')
   })
@@ -347,19 +391,22 @@ function getAdvancedWelcomeListButtons (type = 'all', page = 1, maxPage = 1) {
   return limitButtonRows(rows)
 }
 
-function checkAdvancedWelcomeSend (config, selfId = '', groupOpenid = '') {
+function checkAdvancedWelcomeSend (config, selfId = '', groupOpenid = '', scope = '') {
   const aw = ensureAdvancedWelcomeConfig(config, selfId)
   const group = advancedWelcomeStore.getGroup(selfId, groupOpenid)
   if (!aw.enabled) return { ok: false, reason: '全局高级群欢迎未开启', globalOff: true }
-  if (group?.disabled) return { ok: false, reason: '当前群已关闭欢迎推送', groupDisabled: true }
+  if (advancedWelcomeStore.getGroupSwitch(group, scope)?.disabled) return { ok: false, reason: '当前群已关闭欢迎推送', groupDisabled: true }
+  if (advancedWelcomeStore.isGroupChangeUnconfirmed(selfId, groupOpenid)) return { ok: false, reason: '当前群欢迎设置尚待核实' }
   if (!aw.markdown) return { ok: false, reason: '高级群欢迎Markdown未配置', configError: true }
-  const speechLimitEnabled = aw.speechLimit > 0 && group?.full_message_active === true
-  if (speechLimitEnabled && (Number(group?.speech_since_sent) || 0) < aw.speechLimit) return { ok: false, reason: `上次欢迎后GROUP_MESSAGE_CREATE未达到 ${aw.speechLimit} 次`, limited: true }
-  if (aw.cooldownSeconds > 0 && group?.last_sent_at) {
-    const last = Date.parse(group.last_sent_at)
+  const delivery = scope ? advancedWelcomeStore.getDeliveryState(selfId, groupOpenid, scope) : group
+  const speechLimitEnabled = aw.speechLimit > 0 && fullMessageAvailable(delivery, selfId, groupOpenid, scope)
+  if ((speechLimitEnabled || aw.cooldownSeconds > 0) && advancedWelcomeStore.pendingWelcomeCount(selfId, groupOpenid, scope)) return { ok: false, reason: '上次欢迎待审核', limited: true }
+  if (speechLimitEnabled && (Number(delivery?.speech_since_sent) || 0) < aw.speechLimit) return { ok: false, reason: `上次欢迎后GROUP_MESSAGE_CREATE未达到 ${aw.speechLimit} 次`, limited: true }
+  if (aw.cooldownSeconds > 0 && delivery?.last_sent_at) {
+    const last = Date.parse(delivery.last_sent_at)
     if (Number.isFinite(last) && Date.now() - last < aw.cooldownSeconds * 1000) return { ok: false, reason: `限发间隔 ${aw.cooldownSeconds} 秒内已发送`, limited: true }
   }
-  const counts = advancedWelcomeStore.getSentWindowCounts(selfId, groupOpenid)
+  const counts = advancedWelcomeStore.getSentWindowCounts(selfId, groupOpenid, Date.now(), scope, true)
   const limits = [
     ['total', aw.totalLimit, '单群总次数'],
     ['day', aw.dayLimit, '单群天次数'],
@@ -376,12 +423,14 @@ function checkAdvancedWelcomeSend (config, selfId = '', groupOpenid = '') {
 }
 
 export {
+  createAdvancedWelcomeDelivery,
   advancedWelcomeStore,
   buttonTextWarnings,
   checkAdvancedWelcomeSend,
   ensureAdvancedWelcomeConfig,
   getAdvancedWelcomeListButtons,
   getAdvancedWelcomeListMsg,
+  getAdvancedWelcomeQuotaLines,
   getAdvancedWelcomeLimitMenuButtons,
   getAdvancedWelcomeLimitMenuMsg,
   getAdvancedWelcomeAutoCloseMenuButtons,
