@@ -18,7 +18,6 @@ function ensureIcebreakerConfig (config, selfId = '') {
   const ib = config.icebreaker.bots[key]
   if (typeof ib.groupEnabled !== 'boolean') ib.groupEnabled = false
   if (typeof ib.friendEnabled !== 'boolean') ib.friendEnabled = false
-  if (!Array.isArray(ib.disabledGroups)) ib.disabledGroups = []
   if (typeof ib.groupMarkdown !== 'string') ib.groupMarkdown = ''
   if (typeof ib.friendMarkdown !== 'string') ib.friendMarkdown = ''
   if (typeof ib.groupButtonEnabled !== 'boolean') ib.groupButtonEnabled = false
@@ -56,7 +55,7 @@ function ensureRecallConfig (config, selfId = '') {
 }
 
 // ========== icebreaker menus ==========
-function getIcebreakerMenuMsg (config, selfId = '') {
+function getIcebreakerMenuMsg (config, selfId = '', scope = '') {
   const ib = ensureIcebreakerConfig(config, selfId)
   const isRaw = config.markdown?.[selfId] === 'raw'
   return [
@@ -78,7 +77,7 @@ function getIcebreakerMenuMsg (config, selfId = '') {
     '',
     `>私聊Button: ${ib.friendButtonEnabled ? '开启' : '关闭'}${ib.friendButton ? '' : '(未配置)'}`,
     '',
-    `>禁用群数量: ${ib.disabledGroups.length}`,
+    `>当前环境禁用群数量: ${ib.disabledGroupsByScope?.[scope]?.length || 0}`,
     '',
     `>Markdown模式: ${isRaw ? 'raw' : '纯文本'}`,
     '',
@@ -118,11 +117,11 @@ function getIcebreakerMenuButtons (config, selfId = '') {
 }
 
 // ========== recall menus ==========
-function getRecallMenuMsg (config, selfId = '') {
+function getRecallMenuMsg (config, selfId = '', recallKey = selfId) {
   const rc = ensureRecallConfig(config, selfId)
-  const { canRecall, cannotRecall } = inviteStore.getRecallableList(selfId)
-  const totalUsers = inviteStore.getC2cUserCount(selfId)
-  const dbType = config.inviteDB || 'json'
+  const { canRecall, cannotRecall } = inviteStore.getRecallableList(recallKey)
+  const totalUsers = inviteStore.getC2cUserCount(recallKey)
+  const dbType = inviteStore.type
   return [
     `#[${selfId || '-'}] 召回菜单`,
     '',
@@ -173,7 +172,7 @@ function getRecallMenuButtons () {
 
 function getRecallConfigMsg (config, selfId = '') {
   const rc = ensureRecallConfig(config, selfId)
-  const dbType = config.inviteDB || 'json'
+  const dbType = inviteStore.type
   return [
     `#[${selfId || '-'}] 召回配置`,
     '',
@@ -202,8 +201,8 @@ function getRecallConfigMsg (config, selfId = '') {
   ].join('\n')
 }
 
-function getRecallConfigButtons (config) {
-  const dbType = config.inviteDB || 'json'
+function getRecallConfigButtons () {
+  const dbType = inviteStore.type
   return limitButtonRows([
     [
       dbType === 'level'
@@ -230,9 +229,9 @@ function getRecallConfigButtons (config) {
   ])
 }
 
-function getRecallOverviewMsg (config, selfId = '') {
-  const { canRecall, cannotRecall } = inviteStore.getRecallableList(selfId)
-  const totalUsers = inviteStore.getC2cUserCount(selfId)
+function getRecallOverviewMsg (config, selfId = '', recallKey = selfId) {
+  const { canRecall, cannotRecall } = inviteStore.getRecallableList(recallKey)
+  const totalUsers = inviteStore.getC2cUserCount(recallKey)
   const maxBatch = canRecall.length
   return [
     `#[${selfId || '-'}] 开始召回`,
@@ -261,8 +260,8 @@ function getRecallOverviewMsg (config, selfId = '') {
   ].join('\n')
 }
 
-function getRecallOverviewButtons (config, selfId = '') {
-  const { canRecall } = inviteStore.getRecallableList(selfId)
+function getRecallOverviewButtons (config, selfId = '', recallKey = selfId) {
+  const { canRecall } = inviteStore.getRecallableList(recallKey)
   const maxBatch = canRecall.length
   return limitButtonRows([
     [
@@ -300,9 +299,9 @@ function formatRecallTime (time, offsetHours = 0) {
   return new Date(timestamp + offsetHours * 60 * 60 * 1000).toISOString().replace('T', ' ').slice(0, 19)
 }
 
-function getRecallListMsg (config, selfId = '', type = 'can', page = 1, pageSize = 20, triggerOpenid = '') {
+function getRecallListMsg (config, selfId = '', type = 'can', page = 1, pageSize = 20, triggerOpenid = '', recallKey = selfId) {
   const rc = ensureRecallConfig(config, selfId)
-  const { canRecall, cannotRecall } = inviteStore.getRecallableList(selfId)
+  const { canRecall, cannotRecall } = inviteStore.getRecallableList(recallKey)
   const list = type === 'can' ? canRecall : cannotRecall
   const typeName = type === 'can' ? '可召回' : '不可召回'
   const total = list.length
@@ -347,8 +346,8 @@ function getRecallListMsg (config, selfId = '', type = 'can', page = 1, pageSize
   return lines.join('\n')
 }
 
-function getRecallListButtons (config, selfId = '', type = 'can', page = 1, pageSize = 20) {
-  const { canRecall, cannotRecall } = inviteStore.getRecallableList(selfId)
+function getRecallListButtons (config, selfId = '', type = 'can', page = 1, pageSize = 20, recallKey = selfId) {
+  const { canRecall, cannotRecall } = inviteStore.getRecallableList(recallKey)
   const list = type === 'can' ? canRecall : cannotRecall
   const total = list.length
   const maxPage = Math.max(1, Math.ceil(total / pageSize))
@@ -369,26 +368,55 @@ function getRecallListButtons (config, selfId = '', type = 'can', page = 1, page
 }
 
 async function initInviteStore (config) {
-  const type = config?.inviteDB || 'json'
+  const type = config.inviteDB ?? 'level'
   await inviteStore.init(type)
+  inviteStore._selectionMismatch = type !== inviteStore.type
+  if (type !== inviteStore.type) {
+    config.inviteDB = inviteStore.type
+    logger.warn(`[QQBot-Plugin] inviteDB 配置为 ${type}，当前召回数据位于 ${inviteStore.type}。如需迁移，请使用 #QQBot召回配置 存储 ${type}`)
+  }
 }
 
-async function switchInviteDB (config, configSave, type) {
+async function switchInviteDB (config, configSave, type, checkCurrent) {
   if (type !== 'json' && type !== 'level') return '存储方式仅支持 json 或 level'
+  return inviteStore.withStorageSwitch(() => changeInviteDB(config, configSave, type, checkCurrent))
+}
 
-  const oldType = config.inviteDB || 'json'
-  if (oldType === type) return `存储方式已经是 ${type}`
+async function changeInviteDB (config, configSave, type, checkCurrent) {
+  checkCurrent?.()
+  if (inviteStore.selectionUnverified) await inviteStore.resolveSelection()
+  const oldSetting = config.inviteDB
+  const oldType = inviteStore.type
+  const saveSetting = (value, beforeCommit) => {
+    const apply = target => {
+      if (value === undefined) delete target.inviteDB
+      else target.inviteDB = value
+    }
+    return configSave.stage(apply, () => {
+      apply(config)
+      inviteStore._selectionMismatch = false
+    }, { beforeCommit })
+  }
+  if (!inviteStore._ready) throw new Error('召回源存储不可用，无法安全切换')
+  if (oldType === type) {
+    if (!inviteStore._selectionMismatch && (oldSetting ?? 'level') === type) return `存储方式已经是 ${type}`
+    await saveSetting(type, checkCurrent)
+    return `存储方式已设为 ${type}`
+  }
 
-  const oldData = inviteStore.getAllData()
-  await inviteStore.close()
-
-  config.inviteDB = type
-  await inviteStore.init(type)
-
-  const { inviteCount, c2cCount } = await inviteStore.migrateFrom(oldData)
+  const result = await inviteStore.switchBackend(type, async target => {
+    await saveSetting(type, checkCurrent)
+    try {
+      if (type === 'level') await target.commitLevelSwitch(checkCurrent)
+      else await target.preserveJsonSelection(checkCurrent)
+    } catch (error) {
+      if (error.code !== 'QQBOT_RECALL_BACKEND_UNCONFIRMED') await saveSetting(oldType)
+      throw error
+    }
+  }, checkCurrent)
+  const { inviteCount, c2cCount } = result
   const migrateMsg = (inviteCount || c2cCount) ? `，已迁移 ${inviteCount} 条邀请记录 + ${c2cCount} 条私信用户` : ''
 
-  await configSave()
   return `存储方式已切换为 ${type}${migrateMsg}`
 }
 
