@@ -133,12 +133,30 @@ function mapChanged (values, transform) {
   return changed ? result : values
 }
 
+function escapeTemplateValue (value, key, previous) {
+  if (typeof value !== 'string') return value
+  const imageKey = /^(?:img|image|pic|picture|cover|thumb(?:nail)?|icon)(?:[_-]?(?:url|src))?$/i.test(key)
+  if (imageKey && /^https?:\/\/\S+$/i.test(value)) return value
+  if (value.startsWith('(') && (imageKey || (typeof previous === 'string' && previous.endsWith(']')))) {
+    // An image can span two template keys, followed by display text in the second key.
+    const label = imageKey ? '![]' : previous
+    const start = label.lastIndexOf('![')
+    if (start >= 0) {
+      const end = imageEnd(label + value, start) - label.length
+      if (end > 0) return value.slice(0, end) + escapeMessageLinks(value.slice(end))
+    }
+  }
+  return escapeMessageLinks(value)
+}
+
 function markdownText (value) {
   let result = fields(value, ['content'])
   if (!result || typeof result !== 'object' || Array.isArray(result)) return result
+  let previous
   const params = mapChanged(result.params, param => {
-    if (!param || typeof param !== 'object') return param
-    const values = mapChanged(param.values, escapeMessageLinks)
+    if (!Array.isArray(param?.values)) { previous = undefined; return param }
+    const values = mapChanged(param.values, value => escapeTemplateValue(value, param.key, previous))
+    previous = param.values.at(-1)
     return values === param.values ? param : { ...param, values }
   })
   if (params !== result.params) result = { ...result, params }
