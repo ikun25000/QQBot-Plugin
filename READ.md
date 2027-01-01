@@ -1545,7 +1545,7 @@ bot_state: {
 ```
 
 - 状态：`pending`（待处理）、`approved`（已通过）、`declined`（已拒绝）、`unprocessable`（无法处理）、`invalidated`（已失效）、`expired`（已过期）。
-- 每条记录有稳定 `store_order` 序号，重启不变；审批和详情均支持“序号”或完整 `join_request_id`。
+- 每条记录有稳定 `store_order` 序号，重启不变。审批和详情命令中的纯数字按本地序号处理；纯数字官方申请 ID 写作 `id:7`。
 - 详情页展示本地审批状态 JSON 和官方原始 JSON（`official_payload`，独立保存并递归合并多次来源字段）。
 - 待处理列表页对首条提供“同意首条 / 拒绝首条”快捷按钮。
 
@@ -1577,7 +1577,7 @@ Bot[xxx].getSystemMsg()                      // 单机器人
 e.group.getjoinMsg() / (false) / (0)         // 仅本群已收到的被动事件
 e.group.getjoinMsg(true) / (1)               // 强制请求本群 join_request_list
 Bot.pickGroup(xxx).getjoinMsg(force?)        // 同 pickGroup
-Bot[xxx].setGroupAddRequest(flag, approve, reason?, block?)   // 审批；approve/decline、true/false、1/0、yes/no
+Bot[xxx].setGroupAddRequest(flagOrSequence, approve, reason?, block?)   // 字符串 flag 是官方 ID，数字是本地序号
 this.e.bot.sdk.getSystemMsg() / setGroupAddRequest(...)       // sdk 同样挂载
 ```
 
@@ -1878,3 +1878,41 @@ markdownReference: false
 - 新增 `#QQBot群聊主动结果删除` 与 `#QQBot群聊主动结果删除 全部 确认`。结果页第 1 页显示当前任务进度；发送中的任务不会被清空中断，完成后仍生成新结果。保存失败会在下次查看结果页时重试。
 - 下线提醒与重连成功通知按一次异常重连事务配对：只有本轮已成功发送下线提醒，重连成功后才发送“账号重连成功”；下线提醒失败仍继续重连但不补发成功通知，提醒关闭时两者都不发送。前文“重连成功后发送通知（如已开启）”应按此条件理解。
 - 心跳超时按 `heartbeatTimeout`（默认 60 秒无 ACK）判定；自动重连关闭但提醒开启时，发送“心跳包已失效，自动重连已关闭”。重连超过 120 秒未释放会强制解除重连锁；重试间隔从 5 秒递增到最长 30 秒，当前最多尝试 10 次。
+
+### 2026-10-23：segment.image 用法补充
+
+`segment.image(file, name?)` 是框架提供的标准图片消息段，`file` 不要求公网 URL，支持网络图片、本地路径、`file://`、`base64://` 和 Buffer；发送时会按当前 Markdown/普通图片模式自动处理，不需要先调用 `Bot.uploadImage`。
+
+```js
+import fs from 'node:fs'
+
+// 网络图片
+await this.reply(segment.image('https://example.com/a.png'))
+
+// 本地绝对路径（推荐）
+await this.reply(segment.image('/root/qqbot/data/images/a.png'))
+
+// 本地相对路径：相对于机器人进程工作目录
+await this.reply(segment.image('./data/images/a.png'))
+
+// file:// 本地文件
+await this.reply(segment.image('file:///root/qqbot/data/images/a.png'))
+
+// Buffer
+const buffer = fs.readFileSync('/root/qqbot/data/images/a.png')
+await this.reply(segment.image(buffer))
+
+// base64://，不要省略协议头
+await this.reply(segment.image(`base64://${buffer.toString('base64')}`))
+
+// 图文：普通字符串作为文本，图片作为 image segment
+await this.reply(['图片说明', segment.image(buffer)])
+```
+
+示例中的 `this.reply` 按插件运行环境也可换成 `this.e.reply` 或 `e.reply`，`segment.image` 的用法不变。
+
+- 本地路径必须由机器人进程可读；相对路径以进程工作目录为基准，跨目录调用建议使用绝对路径，本地文件不需要先转成公网 URL。截图、二维码、Canvas 等内存图片可直接传 Buffer，不需要先保存到磁盘或上传到图床。
+- 公网 URL 必须可访问：原生 Markdown 直写时由 QQ 侧拉取，普通图片模式或开启 `markdownImageConvert` 时由机器人进程下载。`localhost` 和内网地址不能直接当作公网图片，请改用本地路径、Buffer 或 base64。
+- 未开启原生 Markdown 时，图片按普通消息发送，由 `qq-official-bot` 上传；本地路径、`file://`、`base64://` 和 Buffer 均可直接使用。开启原生 Markdown 时，公网 URL 默认直接写入；开启 `markdownImageConvert` 时转存，加载自定义图床时交给 Handler 处理；本地路径、Buffer 和 `base64://` 会自动上传或转换。
+- 原生 Markdown 的图片说明读取 segment 的 `summary` 字段，`segment.image(file, name)` 的 `name` 不是图片说明。需要自定义说明时可写 `await this.reply({ ...segment.image(buffer), summary: '图片说明' })`。
+- 原生 Markdown 的内置官方素材上传单图上限为 10MiB，超限时按现有兜底逻辑转腾讯云 CI，CI 不可用时会报错；关闭 Markdown 后仍受 QQ 官方图片接口限制。加载自定义图床时由自定义 Handler 处理 Markdown 图片，本地路径、Buffer 和 `base64://` 仍可直接传入。
