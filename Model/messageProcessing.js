@@ -22,6 +22,7 @@ export function createQQBotMessageTask ({ id, isCurrent, timeoutMs = 30000, opti
     startedAt: Date.now(),
     optionalBudgetMs,
     signal: abort.signal,
+    current: () => !abort.signal.aborted && isCurrent(),
     check () {
       abort.signal.throwIfAborted()
       if (!isCurrent()) throw new DOMException('消息所属连接已失效', 'AbortError')
@@ -30,24 +31,32 @@ export function createQQBotMessageTask ({ id, isCurrent, timeoutMs = 30000, opti
       if (!abort.signal.aborted) abort.abort(new DOMException(message, 'AbortError'))
     },
     onStage,
-    async run (work) {
-      let timer
-      const cancelled = new Promise((resolve, reject) => {
-        const stop = () => reject(abort.signal.reason)
-        abort.signal.addEventListener('abort', stop, { once: true })
-        task.removeAbortListener = () => abort.signal.removeEventListener('abort', stop)
-      })
-      timer = setTimeout(() => {
+    async run (work, prepare) {
+      const { promise: cancelled, reject } = Promise.withResolvers()
+      const stop = () => reject(abort.signal.reason)
+      abort.signal.addEventListener('abort', stop, { once: true })
+      const timer = setTimeout(() => {
         warn(id, 'message-timeout', '消息处理超时，取消本条派发并释放处理槽', { stage: task.stage, elapsedMs: Date.now() - task.startedAt })
         task.cancel('消息处理超过时间上限')
       }, timeoutMs)
+      const finish = () => {
+        clearTimeout(timer)
+        abort.signal.removeEventListener('abort', stop)
+      }
+      // One deadline starts at dequeue. The receipt owner may still be waiting
+      // on storage when it expires. A late continuation cannot start the body.
+      const invoke = async () => {
+        try {
+          task.check()
+          return await Promise.race([tasks.run(task, async () => work()), cancelled])
+        } finally { finish() }
+      }
+      if (!prepare) return invoke()
       try {
         task.check()
-        return await Promise.race([tasks.run(task, async () => { task.check(); return work() }), cancelled])
-      } finally {
-        clearTimeout(timer)
-        task.removeAbortListener()
-      }
+        // invoke() removes the deadline before waiting for the TRSS handler.
+        return await Promise.race([prepare(invoke), cancelled])
+      } finally { finish() }
     }
   }
   return task
@@ -63,7 +72,7 @@ export function assertQQBotMessageTask () {
 export async function runQQBotMessageStep (id, stage, work, {
   optional = false,
   timeoutMs = optional ? 2000 : 10000,
-  fallback
+  fallback, pendingWork = optionalWork
 } = {}) {
   const task = tasks.getStore()
   task?.check()
@@ -72,25 +81,38 @@ export async function runQQBotMessageStep (id, stage, work, {
     task.onStage(stage)
   }
   const key = `${id}:${stage}`
-  let entry = optionalWork.get(key)
+  let entry = pendingWork.get(key)
+  const metric = globalThis[Symbol.for('trss.performance.v1')]
+  const name = `qqbot.${id}.step.${stage}`
   if (optional && (entry?.blocked || entry?.pending >= OPTIONAL_PENDING_LIMIT || task?.optionalBudgetMs <= 0)) {
-    warn(id, stage, '可选消息步骤暂时跳过，继续处理命令', { pending: entry?.pending || 0 })
+    const reason = entry?.blocked ? 'blocked' : entry?.pending >= OPTIONAL_PENDING_LIMIT ? 'concurrency' : 'budget'
+    metric?.observe(`${name}.skip-${reason}`, 0)
+    warn(id, stage, '可选消息步骤暂时跳过，继续处理命令', { pending: entry?.pending || 0, reason })
     return fallback
   }
   if (optional) {
     entry ||= { pending: 0, blocked: false }
     entry.pending++
-    optionalWork.set(key, entry)
+    pendingWork.set(key, entry)
   }
   const startedAt = Date.now()
   let timer
   let stop
+  let timedOut = false
   const limit = optional && task ? Math.min(timeoutMs, task.optionalBudgetMs) : timeoutMs
+  const finish = metric?.begin(name)
   const operation = Promise.resolve().then(() => { task?.check(); return work() })
+  if (metric) operation.then(() => {
+    finish()
+    if (timedOut) metric.observe(`${name}.late-success`, Date.now() - startedAt)
+  }, () => {
+    finish()
+    metric.observe(`${name}.${timedOut ? 'late-failure' : 'failure'}`, Date.now() - startedAt)
+  })
   if (optional) {
     operation.finally(() => {
       entry.pending--
-      if (!entry.pending && optionalWork.get(key) === entry) optionalWork.delete(key)
+      if (!entry.pending && pendingWork.get(key) === entry) pendingWork.delete(key)
     }).catch(() => {})
   }
   try {
@@ -98,6 +120,8 @@ export async function runQQBotMessageStep (id, stage, work, {
       operation,
       new Promise((resolve, reject) => {
         timer = setTimeout(() => {
+          timedOut = true
+          metric?.observe(`${name}.timeout`, Date.now() - startedAt)
           if (optional) entry.blocked = true
           reject(Object.assign(new Error(`消息步骤 ${stage} 超时`), { code: 'QQBOT_MESSAGE_STEP_TIMEOUT' }))
         }, limit)
