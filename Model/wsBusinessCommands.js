@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { getQQBotCommandOperator, getQQBotCommandConversation } from './messageIdentity.js'
 import { businessGroupContext, businessParameterLimits } from './wsBusinessConfig.js'
 
 const switches = { 业务检测: 'enabled', 辅助探测: 'helper', 临时鉴权: 'temporaryIdentify', 自动接管: 'autoTakeover', 静默检测: 'silence', 消耗检测: 'consumption', 允许辅助发送: 'allowSender' }
@@ -12,17 +13,19 @@ const settingConfirmations = new WeakMap()
 const date = value => value ? new Date(value).toLocaleString('zh-CN') : '无'
 const mode = value => ({ all: '全量接收', only_mention: '仅@', mention_and_context: '@及上下文' }[value] || value || '未获取')
 const permission = value => typeof value === 'boolean' ? value ? '允许' : '不允许' : '未获取'
+const count = info => info?.group_member_num_known === false ? '未知' : info?.group_member_num ?? '未知'
+const fill = (text, input) => ({ text, input, send: false })
 
 function groupText (title, group) {
   if (!group) return `${title}：尚未选定`
   const errors = [group.info?.error, group.stateError, group.state?.error].filter(error => error && error.message !== '不是管理员').map(error => error.message || String(error))
   return [`${title}（机器人 ${group.qq}）`, `群名：${group.info?.group_name || '未缓存'}`, `群OpenID：${group.openid}`,
-    `人数：${group.info?.group_member_num || '未知'}`, `主动消息：${permission(group.state?.allow_proactive_msg)}`,
+    `人数：${count(group.info)}`, `主动消息：${permission(group.state?.allow_proactive_msg_known === false ? undefined : group.state?.allow_proactive_msg)}`,
     `接收模式：${mode(group.state?.recv_msg_setting)}`, `群内身份：${group.state?.member_role || '未获取'}`, `资料刷新：${date(group.info?.fetched_at)}`, `权限刷新：${date(group.state?.fetched_at)}`,
     ...(errors.length ? [`资料提示：${[...new Set(errors)].join('；')}`] : [])].join('\n')
 }
 
-export async function handleBusinessCommand ({ event, store, manager, configured, listConfigured = () => [], isLocalEvent, reply, buttons, now = Date.now }) {
+export async function handleBusinessCommand ({ event, store, manager, configured, listConfigured = () => [], isLocalEvent, accountScope = '', getTargetScope = id => id, checkCurrent, reply, replyPage = reply, buttons, now = Date.now }) {
   const context = businessGroupContext(event)
   let msg = String(event.msg || '').trim()
   // Authorization uses the original real mention, never its display spelling.
@@ -52,6 +55,14 @@ export async function handleBusinessCommand ({ event, store, manager, configured
     const value = String(explicit || event.self_id || '')
     if (!configured(value)) throw new Error('请指定本地接收者QQ，例如 #qqbot检测菜单 接收者QQ')
     return value
+  }
+  const bindTarget = id => {
+    const scope = getTargetScope(id)
+    if (!scope) throw new Error('无法确认目标机器人的 AppID 或环境')
+    return () => {
+      checkCurrent?.()
+      if (getTargetScope(id) !== scope) throw new Error('目标机器人的 AppID 或环境已变化，请重新操作')
+    }
   }
   // Guidance only: binding and all switches remain independent. In particular,
   // a missing binding must never undo a successfully saved helper switch.
@@ -86,6 +97,8 @@ export async function handleBusinessCommand ({ event, store, manager, configured
   }
   const bindingReply = (text, requested = 1, detail) => {
     const view = manager.bindingView(id, context)
+    const refreshCommand = commandFor('#qqbot检测绑定状态')
+    const probeCommand = view.probe && commandFor(`#qqbot检测探针详情 ${view.probe.nonce}`)
     const editable = ['选群', '定位'].includes(view.phase)
     const selecting = view.phase === '选群'
     const pages = Math.max(1, Math.ceil(view.candidates.length / 5)), page = Math.max(1, Math.min(pages, requested))
@@ -94,12 +107,13 @@ export async function handleBusinessCommand ({ event, store, manager, configured
       ...view.progress.sides.map(side => `机器人 ${side.qq}：${side.done}/${side.total}，失败${side.failed}${side.error ? `\n${side.error}` : ''}`),
       '刷新不会主动试发；完成后点“重新匹配”或搜索群。'].join('\n') : ''
     const body = [text, `接收者：${id}\n发送者：${view.senderQQ || '尚未指定'}\n待绑定：${view.phase || '无'}\n硬性要求：接收者和发送者不能是同一个机器人，QQ和AppID都必须不同。`,
-      groupText(view.phase ? '接收者当前群' : '接收者绑定群', view.receiver), groupText('发送者已选群', detail || view.sender), progress,
+      groupText(view.phase ? '接收者当前群' : '接收者绑定群', view.receiver), groupText('发送者已选群', view.sender),
+      detail && detail.openid !== view.sender?.openid && groupText('候选群资料 · 非发送者已选群', detail), progress,
       ...(view.lastError ? [`上次操作：${view.lastError}`] : []),
       `候选群 ${page}/${pages}（${view.candidates.length}个，最多保留200个；可用更精确关键词缩小范围）`,
-      candidates.map(group => `${group.index}. ${group.info?.group_name || '未缓存群名'}，人数=${group.info?.group_member_num || '未知'}\n发送者 ${group.qq} 的群OpenID：${group.openid}\n${hint(`#qqbot检测群资料 ${group.index}`, '群资料')}${selecting ? `　${hint(`#qqbot检测选群 ${group.index} ${view.selectionCode}`, '选择此群')}` : group.openid === view.sender?.openid ? '　已选定（不再重复选群）' : ''}`).join('\n\n') || (view.phase ? '暂无候选；这不等于两台机器人不在同一个群。' : '无待选候选群。'),
-      ...(view.probe ? [hint(`#qqbot检测探针详情 ${view.probe.nonce}`, '查看校验探针')] : []),
-      ...(view.phase ? [`当前阶段：${view.phase}；有效至：${date(view.expires)}\n${hint('#qqbot检测绑定状态', '刷新绑定状态')}`] : []),
+      candidates.map(group => `${group.index}. ${group.info?.group_name || '未缓存群名'}，人数=${count(group.info)}\n发送者 ${group.qq} 的群OpenID：${group.openid}\n${hint(`#qqbot检测群资料 ${group.index}`, '群资料')}${selecting ? `　${hint(`#qqbot检测选群 ${group.index} ${view.selectionCode}`, '选择此群')}` : group.openid === view.sender?.openid ? '　已选定（不再重复选群）' : ''}`).join('\n\n') || (view.phase ? '暂无候选；这不等于两台机器人不在同一个群。' : '无待选候选群。'),
+      ...(probeCommand ? [hint(probeCommand, '查看校验探针')] : []),
+      ...(view.phase ? [`当前阶段：${view.phase}；有效至：${date(view.expires)}\n${hint(refreshCommand, '刷新绑定状态')}`] : []),
       ...(view.confirmationCode ? [`主动校验已通过。请原发起人在原群实际@接收者 ${id} 后发送：\n${hint(`#qqbot检测绑定确认 ${view.confirmationCode}`, '确认绑定')}\n点击仅填写命令，不能替代真人真实@。`] : view.phase === '确认' ? ['主动校验已通过，等待原发起人在原群真实@接收者查看确认入口。'] : []),
       ...(view.locator ? [`请真人在同群实际@发送者 ${view.senderQQ} 发送以下特定文本：\n${view.locator}\n定位后仍需主动校验到达原群及原发起人@接收者确认。`] : []),
       ...(editable ? [
@@ -110,74 +124,83 @@ export async function handleBusinessCommand ({ event, store, manager, configured
       ] : [view.phase === '校验' ? '已完成选群，正在等待接收者收到校验探针；无需再次选群。收到后进入真人确认，可点击“刷新绑定状态”。' : view.phase ? '请按当前阶段继续；如需重选，请重新发起绑定。' : '当前无待绑定任务（已完成或已过期）。重新发起绑定后可刷新双方及搜索候选；现有绑定在新确认成功前不变。',
         hint('#qqbot检测绑定 ', '填写发送者QQ重新绑定'), hint(`#qqbot检测强制绑定${view.senderQQ ? ` ${view.senderQQ}` : ' '}`, '特定文本强制定位')])].filter(Boolean).join('\n\n')
     const rows = selecting ? [
-      [{ text: '刷新双方', callback: '#qqbot检测刷新双方' }, { text: '搜索群', input: '#qqbot检测搜群 ', send: false }],
-      [{ text: '群资料', callback: '#qqbot检测群资料' }, { text: '强制绑定', callback: '#qqbot检测强制绑定' }],
-      [{ text: '重新匹配', callback: '#qqbot检测搜群' }, { text: '刷新进度', callback: '#qqbot检测刷新进度' }]
+      [fill('刷新双方', '#qqbot检测刷新双方'), fill('搜索群', '#qqbot检测搜群 ')],
+      [fill('群资料', '#qqbot检测群资料'), fill('强制绑定', '#qqbot检测强制绑定')],
+      [fill('重新匹配', '#qqbot检测搜群'), fill('刷新进度', '#qqbot检测刷新进度')]
     ] : editable ? [
-      [{ text: '刷新双方', callback: '#qqbot检测刷新双方' }, { text: '刷新进度', callback: '#qqbot检测刷新进度' }],
-      [{ text: '强制绑定', callback: '#qqbot检测强制绑定' }, { text: '重新绑定', input: '#qqbot检测绑定 ', send: false }]
-    ] : [[{ text: '刷新状态', callback: '#qqbot检测绑定状态' },
-      ...(view.confirmationCode ? [{ text: '确认绑定', input: `#qqbot检测绑定确认 ${view.confirmationCode}`, send: false }] : view.probe ? [{ text: '查看探针', callback: `#qqbot检测探针详情 ${view.probe.nonce}` }] : [])],
+      [fill('刷新双方', '#qqbot检测刷新双方'), fill('刷新进度', '#qqbot检测刷新进度')],
+      [fill('强制绑定', '#qqbot检测强制绑定'), fill('重新绑定', '#qqbot检测绑定 ')]
+    ] : [[{ text: '刷新状态', callback: refreshCommand },
+      ...(view.confirmationCode ? [{ text: '确认绑定', input: `#qqbot检测绑定确认 ${view.confirmationCode}`, send: false }] : probeCommand ? [{ text: '查看探针', callback: probeCommand }] : [])],
     [{ text: '重新绑定', input: '#qqbot检测绑定 ', send: false },
-      ...(view.senderQQ ? [{ text: '强制绑定', callback: `#qqbot检测强制绑定 ${view.senderQQ}` }] : [])]]
+      ...(view.senderQQ ? [fill('强制绑定', `#qqbot检测强制绑定 ${view.senderQQ}`)] : [])]]
     const navigation = []
-    if (page > 1) navigation.push({ text: '上一页', callback: `#qqbot检测候选 ${page - 1}` })
-    if (page < pages) navigation.push({ text: '下一页', callback: `#qqbot检测候选 ${page + 1}` })
+    if (page > 1) navigation.push(fill('上一页', `#qqbot检测候选 ${page - 1}`))
+    if (page < pages) navigation.push(fill('下一页', `#qqbot检测候选 ${page + 1}`))
     if (navigation.length) rows.push(navigation)
     rows.push([{ text: '返回', callback: commandFor('#qqbot检测辅助菜单') }])
     return reply([body, buttons(...rows)], true)
   }
   try {
+    checkCurrent?.()
     if ((match = /^#q+bot检测(?:绑定\s+(\d+)|选群\s+(\d+)(?:\s+([a-f0-9]{8}))?|绑定确认\s+([a-f0-9]{8})|强制绑定(?:\s+(\d+))?|定位\s+([a-f0-9]{32}))(?:\s+[^#]*)?$/i.exec(msg))) {
       // Full-message peers must not all answer a command actually @another bot.
       if (context.group && context.hasMentions && !context.isYou) return true
       if (context.group && !context.isYou) return result('请在原群使用QQ的@功能真实@对应机器人后发送；点击qbotcmd仅填写命令，不代表已经@。')
       bindingAction = true
       id = target(); await store.loadAccount(id)
-      if (match[6]) return result(await manager.locate(id, match[6], context))
-      if (match[1]) return bindingReply(await manager.bind(id, match[1], context))
-      if (match[2]) return bindingReply(await manager.choose(id, Number(match[2]), context, match[3]))
+      checkCurrent?.()
+      if (match[6]) return result(await manager.locate(id, match[6], context, checkCurrent))
+      if (match[1]) return bindingReply(await manager.bind(id, match[1], context, { checkCurrent }))
+      if (match[2]) return bindingReply(await manager.choose(id, Number(match[2]), context, match[3], checkCurrent))
       if (match[4]) {
-        const text = await manager.confirm(id, match[4], context)
+        const text = await manager.confirm(id, match[4], context, checkCurrent)
         return result(`${text}\n\n${helperActivationHints()}`)
       }
-      return bindingReply(await manager.forceBinding(id, context, match[5]))
+      return bindingReply(await manager.forceBinding(id, context, match[5], checkCurrent))
     }
     if ((match = /^#q+bot检测(刷新双方|刷新进度|群资料(?:\s+(\d+))?|候选(?:\s+(\d+))?|搜群(?:\s+([\s\S]+))?)$/i.exec(msg))) {
       if (context.group && context.hasMentions && !context.isYou) return true
       if (context.group && !context.isYou) return result('请在原群真实@接收者后发送绑定操作；点击qbotcmd仅填写命令。')
       bindingAction = true
       id = target(); await store.loadAccount(id)
+      checkCurrent?.()
       if (match[1] === '刷新双方') {
-        manager.refreshGroups(id, context)
+        manager.refreshGroups(id, context, checkCurrent)
         return bindingReply('已启动双方资料刷新队列；可随时查看进度。')
       }
       if (match[1].startsWith('搜群')) {
-        await manager.searchGroups(id, match[4] || '', context)
+        await manager.searchGroups(id, match[4] || '', context, checkCurrent)
         return bindingReply(match[4] ? `搜索完成：${match[4]}` : '已按当前缓存重新匹配同名群；人数和旧权限仅供参考。')
       }
       const view = manager.bindingView(id)
       if (match[2]) {
         const detail = view.candidates[Number(match[2]) - 1]
         if (!detail) throw new Error('候选群序号无效，请先搜索或查看候选')
-        return bindingReply('所选候选群的缓存资料如下；查看资料不会发送校验。', Math.ceil(Number(match[2]) / 5), detail)
+        return bindingReply('正在查看候选群缓存资料；查看不会改变选择或发送校验。', Math.ceil(Number(match[2]) / 5), detail)
       }
       return bindingReply('双方群资料与候选；群OpenID分别属于对应机器人，不能互换。', Number(match[3]) || 1)
     }
     if ((match = /^#q+bot(业务检测|辅助探测|临时鉴权|自动接管|静默检测|消耗检测|允许辅助发送)\s*(开启|关闭)(?:\s+(\d+))?$/i.exec(msg))) {
-      id = target(match[3]); await store.loadAccount(id)
-      await store.update(id, record => { record.settings.businessDetection[switches[match[1]]] = match[2] === '开启' })
+      id = target(match[3]); const checkTarget = bindTarget(id)
+      await store.loadAccount(id)
+      await store.update(id, record => { record.settings.businessDetection[switches[match[1]]] = match[2] === '开启' }, checkTarget)
       manager.refresh(id)
       return result(`[${id}] ${match[1]}已${match[2]}\n其他开关不变。${match[1] === '临时鉴权' && match[2] === '开启' ? '\n此方法会消耗Session次数，受冷却、每日预算与配额预留限制。' : ''}${match[1] === '辅助探测' && match[2] === '开启' ? `\n\n${helperActivationHints()}` : ''}`)
     }
     if ((match = /^#q+bot检测设置(?:(确认|取消)\s+([a-f0-9]{8})(?:\s+(\d+))?|\s+(静默时间|接管时间|冷却时间|每日次数|保留次数|探针超时|观察时间)\s+(-?\d+(?:\.\d+)?)\s*(分钟|次|秒)?(?:\s+(\d+))?)$/i.exec(msg))) {
       id = target(match[3] || match[7]); await store.loadAccount(id)
-      const actor = String(event.user_id || event.sender?.user_id || context.actor || '')
+      checkCurrent?.()
+      const identity = event.user_id || event.sender?.user_id || context.actor || ''
+      const actor = isLocalEvent ? getQQBotCommandOperator(event) || getQQBotCommandOperator(event, identity) : String(identity)
       if (!actor) throw new Error('缺少操作者身份，无法确认设置修改')
-      const scope = JSON.stringify([String(event.self_id), id, actor, context.group || event.group_id || '', !!isLocalEvent])
+      const targetScope = getTargetScope(id)
+      if (!targetScope) throw new Error('无法确认目标机器人的 AppID 或环境，请重新输入设置')
+      const scope = JSON.stringify([String(event.self_id), id, actor, getQQBotCommandConversation(event, context.group || undefined), !!isLocalEvent, accountScope])
       if (!settingConfirmations.has(store)) settingConfirmations.set(store, new Map())
       const pending = settingConfirmations.get(store)
       for (const [key, value] of pending) if (value.expires <= now()) pending.delete(key)
+      if (pending.get(scope)?.saving) return result('正在保存本次设置，无法取消或重复提交。')
       if (!match[1]) {
         const [key, unit] = parameters[match[4]], value = Number(match[5]), [min, max] = businessParameterLimits[key]
         if (match[6] && match[6] !== unit) return result(`单位应为${unit}`)
@@ -186,18 +209,33 @@ export async function handleBusinessCommand ({ event, store, manager, configured
         if (previous === value) return result(`[${id}] ${match[4]}已是${value}${unit}，无需修改。`)
         const code = randomBytes(4).toString('hex')
         if (pending.size >= 1000) pending.delete(pending.keys().next().value)
-        pending.set(scope, { code, key, value, previous, name: match[4], unit, expires: now() + 120000 })
+        pending.set(scope, { code, key, value, previous, targetScope, name: match[4], unit, expires: now() + 120000 })
         return reply([`[${id}] 请确认修改：${match[4]}\n${previous}${unit} → ${value}${unit}\n两分钟内由原操作者在当前会话确认后才保存，开关保持不变。\n\n${command(`#qqbot检测设置确认 ${code}`, '确认修改')}　${command(`#qqbot检测设置取消 ${code}`, '取消修改')}`,
           buttons([{ text: '确认修改', callback: commandFor(`#qqbot检测设置确认 ${code}`) }, { text: '取消修改', callback: commandFor(`#qqbot检测设置取消 ${code}`) }])], true)
       }
       const edit = pending.get(scope)
       if (!edit || edit.code !== match[2].toLowerCase()) return result('修改确认不存在或已过期，请重新输入设置；未修改配置。')
-      pending.delete(scope)
-      if (match[1] === '取消') return result('已取消本次修改，配置保持不变。')
-      await store.update(id, record => {
-        if (now() >= edit.expires || record.settings.businessDetection[edit.key] !== edit.previous) throw new Error('确认已过期或该设置已变化，请重新输入设置')
-        record.settings.businessDetection[edit.key] = edit.value
-      })
+      if (edit.targetScope !== targetScope) {
+        pending.delete(scope)
+        return result('目标机器人的 AppID 或环境已变化，请重新输入设置；未修改配置。')
+      }
+      if (match[1] === '取消') {
+        pending.delete(scope)
+        return result('已取消本次修改，配置保持不变。')
+      }
+      const checkEdit = () => {
+        checkCurrent?.()
+        if (getTargetScope(id) !== edit.targetScope) throw new Error('目标机器人的 AppID 或环境已变化，请重新输入设置')
+        if (pending.get(scope) !== edit || now() >= edit.expires) throw new Error('确认已过期或已取消，请重新输入设置')
+      }
+      edit.saving = true
+      try {
+        await store.update(id, record => {
+          if (record.settings.businessDetection[edit.key] !== edit.previous) throw new Error('该设置已变化，请重新输入设置')
+          record.settings.businessDetection[edit.key] = edit.value
+        }, checkEdit)
+        if (pending.get(scope) === edit) pending.delete(scope)
+      } finally { edit.saving = false }
       manager.refresh(id)
       return result(`[${id}] ${edit.name}已设为${edit.value}${edit.unit}\n开关保持不变。`)
     }
@@ -209,12 +247,23 @@ export async function handleBusinessCommand ({ event, store, manager, configured
     }
     if ((match = /^#q+bot查看辅助对象(?:\s+(\d+))?$/i.exec(msg))) {
       id = target(match[1]); await store.loadAccount(id)
-      const ids = listConfigured().filter(receiver => store.settings(receiver).businessDetection?.binding?.senderQQ === id)
-      return result(`[${id}] 已绑定本机作为发送者的接收者：${ids.join('、') || '无'}\n本机允许协助发送：${state(store.settings(id).businessDetection.allowSender)}`)
+      const sender = store.settings(id).businessDetection
+      const ids = [], unreadable = []
+      for (const receiver of listConfigured()) {
+        if (receiver === id) continue
+        try {
+          if (store.settings(receiver).businessDetection?.binding?.senderQQ === id) ids.push(receiver)
+        } catch { unreadable.push(receiver) }
+      }
+      const receivers = ids.join('、') || (unreadable.length ? '暂未查到' : '无')
+      const warning = unreadable.length ? `\n以下账号的 WS 设置无法读取，结果不完整：${unreadable.join('、')}` : ''
+      return result(`[${id}] 已绑定本机作为发送者的接收者：${receivers}\n本机允许协助发送：${state(sender.allowSender)}${warning}`)
     }
     if ((match = /^#q+bot(?:立即检测(?:\s+(辅助|临时))?|检测绑定校验)(?:\s+(\d+))?$/i.exec(msg))) {
-      id = target(match[2]); await store.loadAccount(id)
-      const value = await manager.check(id, msg.includes('绑定校验') ? 'helper' : { 辅助: 'helper', 临时: 'temporary' }[match[1]] || 'auto', { manual: true })
+      id = target(match[2]); const checkTarget = bindTarget(id)
+      await store.loadAccount(id)
+      checkTarget()
+      const value = await manager.check(id, msg.includes('绑定校验') ? 'helper' : { 辅助: 'helper', 临时: 'temporary' }[match[1]] || 'auto', { manual: true, checkCurrent: checkTarget })
       return result(`[${id}] ${resultText(value)}`)
     }
     if ((match = /^#q+bot停止检测(?:\s+(\d+))?$/i.exec(msg))) {
@@ -222,8 +271,9 @@ export async function handleBusinessCommand ({ event, store, manager, configured
       return result('已请求取消当前检测；不关闭已经接管的主连接，不改变配置开关。')
     }
     if ((match = /^#q+bot检测解绑(?:\s+(\d+))?$/i.exec(msg))) {
-      id = target(match[1]); await store.loadAccount(id)
-      return result(await manager.unbind(id))
+      id = target(match[1]); const checkTarget = bindTarget(id)
+      await store.loadAccount(id)
+      return result(await manager.unbind(id, checkTarget))
     }
     match = /^#q+bot检测(菜单|状态|记录|绑定状态|辅助菜单|临时菜单|策略菜单)(?:\s+(\d+))?$/i.exec(msg)
     if (!match) return false
@@ -242,7 +292,7 @@ export async function handleBusinessCommand ({ event, store, manager, configured
     const binding = config.binding
     const bindingText = binding ? `发送者：${binding.senderQQ}\n发送者群OpenID：${binding.senderGroup}\n接收者群OpenID：${binding.receiverGroup}` : '尚未绑定'
     if (match[1] === '绑定状态') return bindingReply(`[${id}] ${bindingText}\n待绑定阶段：${status.pending || '无'}`)
-    if (match[1] === '辅助菜单') return reply([
+    if (match[1] === '辅助菜单') return replyPage([
       `[${id}] 辅助探测：${switchState('辅助探测')}\n本机允许协助发送：${switchState('允许辅助发送')}\n${bindingText}\n点击当前状态可填写切换命令。\n\n\`\`\`text\n绑定准备：\n将两个不同AppID的本地机器人拉入同群，\n发送者允许主动消息、接收者全量接收。\n\n真人实际@接收者发送：\n#qqbot检测绑定 发送者QQ\n\n找不到候选时可刷新双方最近50个入站群、\n搜索后选群，或用特定文本强制定位；\n仍需主动校验和原发起人在原群@接收者确认。\n单一候选会自动进入校验，无需再次选群；\n校验到达后点刷新绑定状态，按确认入口继续。\n绑定不会开启检测；后续探测需发送者开启协助。\n点击命令只填写文本，仍需真人真实@后发送。\n\`\`\`\n\n${helperMechanism}\n\n${hint('#qqbot检测绑定 ', '填写发送者QQ开始绑定')}\n\n${hint('#qqbot检测强制绑定 ', '填写发送者QQ强制定位')}\n\n${command('#qqbot检测绑定状态', '绑定状态与群资料')}\n\n${command('#qqbot立即检测 辅助', '立即辅助检测')}\n\n${command('#qqbot检测解绑', '解除绑定')}`,
       buttons([toggle('辅助探测', 'helper'), { text: '绑定状态', callback: commandFor('#qqbot检测绑定状态') }],
         [{ text: '立即检测', callback: commandFor('#qqbot立即检测 辅助') }, { text: '返回', callback: commandFor('#qqbot检测菜单') }])
