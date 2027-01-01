@@ -6,7 +6,7 @@ export function wsDefaults () {
     sessionSave: false,
     sandbox: false,
     offline: { enabled: false, interval: 5, autoReconnect: true, heartbeatTimeout: 60000, maxRetry: '.inf' },
-    notifications: { enabled: false, zero: false, consumption: false, offline: false, method: 'sendmastermsg', recipient: '' },
+    notifications: { enabled: false, zero: false, consumption: false, offline: false, method: 'sendmastermsg', recipient: '', recipientEnvironment: '' },
     businessDetection: businessDefaults()
   }
 }
@@ -29,6 +29,7 @@ export function wsSettings (value = {}) {
   for (const key of ['enabled', 'zero', 'consumption', 'offline']) if (typeof result.notifications[key] !== 'boolean') invalid(`notifications.${key}`)
   if (!['sendmastermsg', '本号'].includes(result.notifications.method)) invalid('notifications.method')
   if (typeof result.notifications.recipient !== 'string') invalid('notifications.recipient')
+  if (typeof result.notifications.recipientEnvironment !== 'string') invalid('notifications.recipientEnvironment')
   validateBusinessSettings(result.businessDetection, invalid)
   return result
 }
@@ -43,30 +44,32 @@ export function createWsYamlSettings ({ config, save }) {
     return next
   }
   const read = id => wsSettings(config.bots?.[id]?.ws)
-  async function persist (id, value, force = false) {
+  async function persist (id, value, force = false, checkCurrent) {
     const next = wsSettings(value)
-    if (config.bots !== undefined && !object(config.bots)) throw new Error('bots配置必须是对象')
-    const bots = config.bots ||= {}
-    if (bots[id] !== undefined && !object(bots[id])) throw new Error(`bots.${id} 配置必须是对象`)
-    const bot = bots[id] ||= {}
-    const previous = bot.ws
-    if (!force && JSON.stringify(previous) === JSON.stringify(next)) return next
-    bot.ws = next
-    try { await save() } catch (error) {
-      // Never undo a later user edit or another setting's unrelated changes.
-      if (bot.ws === next) {
-        if (previous === undefined) delete bot.ws
-        else bot.ws = previous
-      }
-      throw error
+    const apply = target => {
+      if (target.bots !== undefined && !object(target.bots)) throw new Error('bots配置必须是对象')
+      const bots = target.bots ||= {}
+      if (bots[id] !== undefined && !object(bots[id])) throw new Error(`bots.${id} 配置必须是对象`)
+      const bot = bots[id] ||= {}
+      bot.ws = next
     }
+    if (!force && JSON.stringify(config.bots?.[id]?.ws) === JSON.stringify(next)) return next
+    await save.stage(apply, () => apply(config), { beforeCommit: checkCurrent })
     return next
   }
   return {
     read,
-    write: (id, value, expected) => serial(() => {
+    // Reload and writes validate the entire record. Read this flag directly
+    // on dispatch so an in-place edit or replacement is visible immediately.
+    sessionSaving (id) {
+      const ws = config.bots?.[id]?.ws
+      if (ws === undefined || (object(ws) && ws.sessionSave === undefined)) return false
+      return typeof ws?.sessionSave === 'boolean' ? ws.sessionSave : read(id).sessionSave
+    },
+    write: (id, value, expected, checkCurrent) => serial(() => {
+      checkCurrent?.()
       if (expected && JSON.stringify(read(id)) !== JSON.stringify(expected)) throw new Error('WS配置已刷新，请重试本次设置')
-      return persist(id, value)
+      return persist(id, value, false, checkCurrent)
     }),
     migrate: (id, stored, legacy) => serial(async () => {
       const explicit = config.bots?.[id]?.ws
