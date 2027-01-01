@@ -199,7 +199,7 @@ async function redisClient ({ url, shared, database, path, id }) {
   try {
     const socket = { reconnectStrategy: false, connectTimeout: 5000 }
     if (shared) {
-      const duplicate = shared.duplicate({ database, disableOfflineQueue: true, socket: { ...shared.options.socket, ...socket } })
+      const duplicate = shared.duplicate({ database, disableOfflineQueue: true, pingInterval: 0, socket: { ...shared.options.socket, ...socket } })
       check(duplicate && duplicate !== shared)
       client = duplicate
     } else {
@@ -223,14 +223,21 @@ async function redisClient ({ url, shared, database, path, id }) {
         } while (cursor !== '0')
       },
       async get (key) {
-        const script = `local t = redis.call('TIME'); local ttl = redis.call('PTTL', KEYS[1]);
-          if ttl == -2 then return nil end
-          local deadline = 0
-          if ttl >= 0 then deadline = t[1]*1000 + math.floor(t[2]/1000) + ttl end
-          return {deadline, redis.call('DUMP', KEYS[1])}`
-        const args = ['EVAL', script, '1', key]
-        const row = await (binary === client ? client.sendCommand(args, { returnBuffers: true }) : binary.sendCommand(args))
-        if (row) return { expires: Number(row[0]), data: row[1] }
+        // This connection is exclusive to the backup. Submit a single ordered
+        // batch and decode EXEC as binary so DUMP never passes through UTF-8.
+        const [start, time, ttl, dump, row] = await Promise.all([
+          command(['MULTI']), command(['TIME']), command(['PTTL', key]), command(['DUMP', key]),
+          binary === client ? client.sendCommand(['EXEC'], { returnBuffers: true }) : binary.sendCommand(['EXEC'])
+        ])
+        const invalid = 'Redis 快照事务读取失败，请检查 TIME、PTTL、DUMP 和事务权限'
+        check(start === 'OK' && [time, ttl, dump].every(value => value === 'QUEUED') && Array.isArray(row) && row.length === 3, invalid)
+        const [clock, remaining, data] = row
+        check(Array.isArray(clock) && clock.length === 2 && Number.isSafeInteger(remaining) && remaining >= -2, invalid)
+        if (remaining === -2 && data === null) return
+        check(remaining !== -2 && Buffer.isBuffer(data), invalid)
+        const now = Number(clock[0]) * 1000 + Math.floor(Number(clock[1]) / 1000)
+        check(Number.isSafeInteger(now) && now > 0, invalid)
+        return { expires: remaining === -1 ? 0 : now + remaining, data }
       },
       async beforeWrite () {
         const info = await command(['INFO', 'memory'])
