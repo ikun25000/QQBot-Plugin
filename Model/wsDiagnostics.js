@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { redactErrorText } from './errorLog.js'
 
 export function wsSessionLabel (value) {
   const id = String(value || '')
@@ -8,11 +9,7 @@ export function wsSessionLabel (value) {
 }
 
 export function redactWsText (value, secrets = []) {
-  let text = String(value || '')
-  for (const secret of secrets) if (secret) text = text.split(String(secret)).join('[redacted]')
-  return text
-    .replace(/((?:access[_-]?token|client[_-]?secret|app[_-]?secret|session[_-]?id|authorization|token|secret)["']?\s*[:=]\s*)(["'])(.*?)\2/gi, '$1"[redacted]"')
-    .replace(/((?:access[_-]?token|client[_-]?secret|app[_-]?secret|session[_-]?id|authorization|token|secret)["']?\s*[:=]\s*)(?:QQBot\s+|Bearer\s+)?[^\s,;}\])"']+/gi, '$1[redacted]')
+  return redactErrorText(value, secrets)
 }
 
 export function wsErrorDiagnostic (error, stage, secrets = []) {
