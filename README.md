@@ -67,6 +67,8 @@ npm install --prefix plugins/QQBot-Plugin
 
 升级前先做在线全量备份，另存对应的插件代码。更新插件文件后完整重启框架。旧数据会按账号在后台迁移，可查看[迁移进度、存储分析与回滚说明](docs/storage.md)。
 
+使用 Redis 时可保留框架默认的 `disable_eval` 设置。[DAU 统计](docs/statistics.md#切换统计存储) 在 Redis 脚本不可用时自动切换到独立连接事务，[全量备份和还原](docs/full-backup.md) 无需 Redis `EVAL` 权限。
+
 ## 常见问题
 
 | 现象 | 建议先检查 |
