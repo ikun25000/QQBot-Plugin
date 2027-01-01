@@ -2,6 +2,8 @@
 
 将 QQ 开放平台的官方机器人接入 TRSS-Yunzai，接收群聊、好友私聊和频道事件。可在同一套框架中管理多个机器人，发送 Markdown、按钮和文件，管理群成员，查询消息记录与活跃统计。
 
+[![QQ 群](https://img.shields.io/badge/QQ%E7%BE%A4-1104237862-blue?logo=tencentqq&logoColor=white)](https://qm.qq.com/q/AmAhsyn22k)
+
 [安装与登录](#安装与登录) · [常用命令](#常用命令) · [备份与升级](#备份与升级) · [常见问题](#常见问题) · [开发接口](#开发接口)
 
 ## 安装与登录
