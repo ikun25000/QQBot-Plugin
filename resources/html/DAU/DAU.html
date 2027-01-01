@@ -1,298 +1,189 @@
-﻿<!DOCTYPE html>
-<html>
-
+<!DOCTYPE html>
+<html lang="zh-CN">
 <head>
-  <meta http-equiv="content-type" content="text/html;charset=utf-8" />
-  <link rel="shortcut icon" href="#" />
-  <link rel="stylesheet" type="text/css" href="{{pluResPath}}html/DAU/DAU.css" />
-  <link rel="preload" href="{{pluResPath}}script/g2plot.min.js" as="script" />
-  <link rel="preload" href="{{pluResPath}}font/tttgbnumber.ttf" as="font">
-  <link rel="preload" href="{{pluResPath}}font/ruizizhenyan.ttf" as="font">
-  <link rel="preload" href="{{pluResPath}}html/DAU/img/bg.webp" as="image">
+  <meta charset="utf-8">
+  <link rel="shortcut icon" href="#">
+  <link rel="stylesheet" href="{{pluResPath}}html/DAU/DAU.css">
 </head>
+<body>
+<main id="container" class="{{if hourly}}hourly{{else}}daily{{/if}} {{if more}}detail{{/if}}">
+  <header>
+    <svg class="sky" viewBox="0 0 568 186" aria-hidden="true">
+      <g fill="none" stroke="#90d9ff" opacity=".18">
+        <path d="M0 195Q120 120 222 137T530 -5 M0 190Q120 109 222 128T530 -11 M0 185Q120 98 222 119T530 -17 M0 180Q120 87 222 110T530 -23 M0 175Q120 76 222 101T530 -29 M0 170Q120 65 222 92T530 -35 M0 165Q120 54 222 83T530 -41"/>
+      </g>
+      <g fill="#a3e9ff" opacity=".65">
+        <circle cx="340" cy="94" r="5"/><circle cx="181" cy="45" r="3"/><circle cx="438" cy="142" r="3"/>
+        <path d="M270 52l3 9 9 3-9 3-3 9-3-9-9-3 9-3Z"/>
+      </g>
+    </svg>
+    <div class="avatar">{{if avatar}}<img src="{{avatar}}" alt="">{{else}}Q{{/if}}</div>
+    <div class="identity">
+      <div class="brand">DAU PRO <span>/ {{if more}}更多信息{{else}}数据概览{{/if}}</span></div>
+      <h1>{{nickname || 'QQ 机器人'}}</h1>
+    </div>
+    <div class="stamp"><strong>{{date}}</strong>{{updated}}</div>
+  </header>
 
-<body class="bg">
-  <div class="container" id="container">
-    <div class="title-box">
-      <div class="info">
-        <!-- <div class="uid"></div> -->
-        <div class="month">
-          <img class="avatar" src="{{avatar}}" />
-          {{nickname}} - QQBOTDAU
-        </div>
+  {{if hourly}}
+  <section class="intro">
+    <strong>{{period}}</strong>
+    <span>按小时统计　·　<i></i>今日 {{asOf}} 之后</span>
+  </section>
+  {{/if}}
+  <h2>
+    <svg class="icon" viewBox="0 0 24 24"><path d="M3 4h7v7H3z M14 4h7v7h-7z M3 15h7v6H3z M14 15h7v6h-7z"/></svg>
+    核心数据
+    <span>{{if hourly}}今日累计至 {{asOf}}{{else}}{{period}}{{/if}}　·　日环比为昨日较前日变化</span>
+  </h2>
+  <div class="grid">
+    {{each core card}}
+    <section class="card">
+      <h3>
+        <svg class="icon" viewBox="0 0 24 24">
+          {{if card.index === 0}}<path d="M16 21v-1a6 6 0 0 0-6-6H8a6 6 0 0 0-6 6v1 M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M16 4q6 3 0 7 M18 15q4 1 4 6"/>
+          {{else if card.index === 1}}<path d="M6 18H5a3 3 0 0 1-3-3V6q0-3 3-3h14q3 0 3 3v9q0 3-3 3h-7l-6 4z M7 9h10 M7 13h6"/>
+          {{else if card.index === 2}}<path d="M12 16V3m-6 6 6-6 6 6 M3 15v4q0 2 2 2h14q2 0 2-2v-4"/>
+          {{else}}<path d="M12 3v13m-6-6 6 6 6-6 M3 15v4q0 2 2 2h14q2 0 2-2v-4"/>{{/if}}
+        </svg>
+        {{card.label}}<span>{{card.todayLabel}}</span>
+      </h3>
+      <div class="number {{card.size}}">{{card.value}}{{if card.value !== '—'}}<small>{{card.unit}}</small>{{/if}}</div>
+      <div class="compare">
+        <div>昨日全天<b>{{card.yesterday}}</b></div>
+        <div>前日全天<b>{{card.previous}}</b></div>
+        <div>日环比<b class="{{card.comparison.tone}}">{{card.comparison.short || card.comparison.text}}</b></div>
       </div>
-    </div>
-    <div class="data-box">
-      <div class="average">
-        <div class="head">最近{{totalDAU.days}}日平均DAU</div>
-        <div class="primogems">
-          <div class="icon-user"></div>
-          <div class="text">上行消息人数：{{totalDAU.user_count}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-group"></div>
-          <div class="text">上行消息群数：{{totalDAU.group_count}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-msg"></div>
-          <div class="text">上行消息量：{{totalDAU.receive_msg_count}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-msg"></div>
-          <div class="text">全量/非全量：{{totalDAU.receive_msg_full_count}}/{{totalDAU.receive_msg_at_count}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-send"></div>
-          <div class="text">下行消息量：{{totalDAU.send_msg_count}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-group"></div>
-          <div class="text">总群数：{{groupNum}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-user"></div>
-          <div class="text">总用户：{{userNum}}</div>
-        </div>
+      <div class="parts">
+        {{each card.parts part}}<span class="{{part.series}}">{{part.label}} <b>{{part.value}}</b></span>{{/each}}
       </div>
-      <div class="average">
-        <div class="head">今日DAU</div>
-        <div class="primogems">
-          <div class="icon-user"></div>
-          <div class="text">上行消息人数：{{todayDAU.user_count}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-group"></div>
-          <div class="text">上行消息群数：{{todayDAU.group_count}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-msg"></div>
-          <div class="text">上行消息量：{{todayDAU.receive_msg_count}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-msg"></div>
-          <div class="text">全量/非全量：{{todayDAU.receive_msg_full_count}}/{{todayDAU.receive_msg_at_count}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-send"></div>
-          <div class="text">下行消息量：{{todayDAU.send_msg_count}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-group"></div>
-          <div class="text">新增群数：{{todayDAU.group_increase_count}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-group"></div>
-          <div class="text">减少群数：{{todayDAU.group_decrease_count}}</div>
-        </div>
+      {{if more}}
+      <div class="legend">
+        <span class="total">合计</span>
+        {{each card.parts part}}<span class="{{part.series}}">{{part.label}}</span>{{/each}}
       </div>
-      <div class="average">
-        <div class="head">昨日DAU</div>
-        <div class="primogems">
-          <div class="icon-user"></div>
-          <div class="text">上行消息人数：{{yesterdayDau.user_count||"-"}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-group"></div>
-          <div class="text">上行消息群数：{{yesterdayDau.group_count||"-"}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-msg"></div>
-          <div class="text">上行消息量：{{yesterdayDau.receive_msg_count||"-"}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-msg"></div>
-          <div class="text">全量/非全量：{{yesterdayDau.receive_msg_full_count||"-"}}/{{yesterdayDau.receive_msg_at_count||"-"}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-send"></div>
-          <div class="text">下行消息量：{{yesterdayDau.send_msg_count||"-"}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-group"></div>
-          <div class="text">新增群数：{{yesterdayDau.group_increase_count}}</div>
-        </div>
-        <div class="primogems">
-          <div class="icon-group"></div>
-          <div class="text">减少群数：{{yesterdayDau.group_decrease_count}}</div>
-        </div>
+      {{/if}}
+      {{if card.chart.empty}}<div class="empty">暂无{{if hourly}}分时{{else}}日趋势{{/if}}数据</div>{{else}}<img class="plot" src="{{card.chart.src}}" alt="{{card.label}}趋势">{{/if}}
+      {{if !card.chart.empty || card.chart.current}}
+      <div class="peak">
+        {{if card.chart.peakDate}}
+        <span>峰值 <b>{{card.chart.peakDate}}</b>{{if !hourly}}　<b>{{card.chart.top}}</b> {{card.unit}}{{/if}}</span>
+        {{/if}}
+        {{if card.chart.current}}<span>{{partialTime}}　<b>{{card.chart.current}}</b></span>{{/if}}
       </div>
-    </div>
-    <div class="chart-box">
-      <div class="head">DAU {{monthly}}</div>
-      <div class="chart-info">
-        <div class="chartContainer" id="chartContainer-coldata"></div>
-      </div>
-    </div>
-    <div class="chart-box">
-      <div class="chart-info">
-        <div class="chartContainer" id="chartContainer-linedata"></div>
-      </div>
-    </div>
-    <div class="box">
-      <div id="chartContainer"></div>
-      <ul class="tooltip">
-        {{each group val}}
-        <li>
-          <i style="background: {{val.color}}"></i>
-          <span class="action"><em>{{val.name}}</em></span>
-          <span class="num"><em>{{val.num}}</em></span>
-          <span class="percent"><em>{{val.percent}}</em></span>
-        </li>
-        {{/each}}
-      </ul>
-    </div>
+      {{/if}}
+    </section>
+    {{/each}}
   </div>
+  <section class="sources">
+    {{each sources item}}<span>今日{{item.label}} <b>{{item.value}}{{if item.value !== '—'}} 条{{/if}}</b></span>{{/each}}
+    {{if notes.length}}<span>{{notes[0]}}</span>{{/if}}
+  </section>
+  <div class="caption">
+    {{if hourly}}{{if hourNote}}<p>{{hourNote}}</p>{{/if}}{{else}}<p>折线展示近 {{days}} 个完整自然日，今日累计单列。缺日断开，峰值标注首次出现日期。</p>{{/if}}
+    {{each notes note i}}{{if i > 0}}<p>{{note}}</p>{{/if}}{{/each}}
+  </div>
+
+  <h2>
+    <svg class="icon" viewBox="0 0 24 24"><path d="M1 12h5l4-9 4 18 4-9h5"/></svg>
+    互动质量<span>本地统计　·　{{status}}　·　{{qualityPeriod}}</span>
+  </h2>
+  <div class="grid">
+    {{each interactionQuality item}}
+    <section class="card quality" style="--accent:{{item.color}}">
+      <h3>{{item.label}}<strong class="{{if item.value && item.value.length > 10}}long{{/if}}">{{item.value}}</strong></h3>
+      <div class="compare">
+        <div>昨日全天<b>{{item.yesterday}}</b></div>
+        <div>前日全天<b>{{item.previous}}</b></div>
+        <div>日环比<b class="{{item.comparison.tone}}">{{item.comparison.short || item.comparison.text}}</b></div>
+      </div>
+      {{if item.chart.empty}}<div class="empty">暂无{{if hourly}}分时{{else}}日趋势{{/if}}数据</div>{{else}}<img class="plot" src="{{item.chart.src}}" alt="{{item.label}}趋势">{{/if}}
+      {{if item.chart.current}}<div class="peak"><span>当前小时　<b>{{item.chart.current}}</b></span></div>{{/if}}
+    </section>
+    {{/each}}
+  </div>
+  {{if hourly && qualityHourNote}}<p class="caption">{{qualityHourNote}}</p>{{/if}}
+  <section class="notes">
+    <h3>
+      <svg class="icon" viewBox="0 0 24 24"><path d="M22 12A10 10 0 1 1 2 12a10 10 0 0 1 20 0 M12 11v5 M12 7v.3"/></svg>
+      {{if more}}统计口径{{else}}应答率说明{{/if}}
+    </h3>
+    {{each replyNotes note}}<p><b>{{note.label}}</b><span>{{note.text}}</span></p>{{/each}}
+  </section>
+
+  {{if more}}
+  <h2>
+    <svg class="icon" viewBox="0 0 24 24"><path d="M3 3h18v18H3z M3 9h18 M3 15h18 M10 9v12"/></svg>
+    指标对照<span>{{if !hourly}}日均按有效天数计算　·　{{/if}}日环比为昨日较前日变化　·　缺失或无法计算显示「—」</span>
+  </h2>
+  <section class="comparison">
+    {{each rows item i}}
+    {{if i === 0 || item.label === '上行消息' || item.label === '总用户' || item.label === '应答成功率'}}
+    <div class="row labels">
+      <span>{{if i === 0}}活跃规模{{else if item.label === '上行消息'}}消息收发{{else if item.label === '总用户'}}联系人与群变动{{else}}互动质量{{/if}}</span>
+      <span>今日</span><span>昨日</span><span>前日</span><span>日环比</span>
+      {{if !hourly}}<span>{{days}} 天日均</span><span>有效天数</span>{{/if}}
+    </div>
+    {{/if}}
+    <div class="row">
+      <span>{{item.label}}</span><b>{{item.today}}</b><span>{{item.yesterday}}</span><span>{{item.previous}}</span>
+      <b class="{{item.comparison.tone}}">{{item.comparison.short || item.comparison.text}}</b>
+      {{if !hourly}}<span>{{item.average}}</span><span>{{item.days}}</span>{{/if}}
+    </div>
+    {{/each}}
+  </section>
+  {{else}}
+  <h2>
+    <svg class="icon" viewBox="0 0 24 24"><path d="M6 18H5a3 3 0 0 1-3-3V6q0-3 3-3h14q3 0 3 3v9q0 3-3 3h-7l-6 4z M7 9h10 M7 13h6"/></svg>
+    联系人与群变动<span>联系人取当前缓存　·　变动统计至今日 {{asOf}}</span>
+  </h2>
+  <section>
+    <div class="metrics">{{each contacts item}}<div>{{item.label}}<b>{{item.value}}</b></div>{{/each}}</div>
+    <div class="metrics changes">{{each changes item}}<div>{{item.label}}<b>{{item.value}}</b></div>{{/each}}</div>
+  </section>
+  {{/if}}
+
+  <h2>
+    <svg class="icon" viewBox="0 0 24 24"><path d="M4 20V10h4v10z M10 20V4h4v16z M16 20v-7h4v7z"/></svg>
+    {{if calls.notice}}调用分布{{else}}插件调用 Top {{if more}}10{{else}}3{{/if}}<span>今日累计 {{calls.total}}{{if calls.total !== '—'}} 次{{/if}}</span>{{/if}}
+  </h2>
+  {{if calls.notice}}
+  <section class="notice">{{calls.notice}}</section>
+  {{else}}
+  <section class="ranking">
+    {{if calls.notices}}<p class="notice">{{calls.notices}}</p>{{/if}}
+    {{if calls.pluginNote}}<p class="notice">{{calls.pluginNote}}</p>{{/if}}
+    {{each calls.ranking plugin i}}
+    <div class="row {{if i < 3}}leader{{else if plugin.rank === '…'}}others{{/if}}">
+      <strong>{{plugin.rank}}</strong><span>{{plugin.name}}</span>
+      <div class="bar"><div style="width:{{plugin.width}}%"></div></div>
+      <span>{{plugin.count}} 次</span><span>{{plugin.percent}}</span>
+    </div>
+    {{/each}}
+  </section>
+  <h2>
+    <svg class="icon" viewBox="0 0 24 24"><path d="M7 6l-5 6 5 6 M17 6l5 6-5 6 M14 3l-4 18"/></svg>
+    接口请求<span>{{if calls.interfaceNote}}{{calls.interfaceNote}}{{else}}今日累计 {{calls.requestCount}} 次{{/if}}</span>
+  </h2>
+  <section class="api">
+    <div class="metrics">{{each calls.requests item}}<div>{{item.label}}<b class="request-{{item.key}}">{{item.value}}</b></div>{{/each}}</div>
+    {{if calls.worst}}<p class="notice worst">{{calls.worst}}</p>{{/if}}
+    {{if more && calls.interfaces.length}}
+    <div class="row labels"><span>接口</span><span>成功</span><span>错误</span><span>待确认</span></div>
+    {{each calls.interfaces item}}
+    <div class="row">
+      <span>{{if item.method && item.path}}<b class="{{item.method}}">{{item.method}}</b>{{item.path}}{{else}}{{item.route}}{{/if}}</span>
+      <span>{{item.success}}</span><span>{{item.error}}</span><span>{{item.pending}}</span>
+    </div>
+    {{/each}}
+    {{/if}}
+    {{if calls.next}}<p class="notice">{{calls.next}}</p>{{/if}}
+  </section>
+  {{/if}}
+  <footer>
+    {{if more}}<b>DAU PRO　/　{{nickname || 'QQ 机器人'}}</b><span>{{zone}} {{date}} {{asOf}}</span>
+    {{else}}<span>查看分类趋势{{if !summaryOnly}}与接口明细{{/if}}　<b>{{moreCommand}}</b></span><span>{{zone}}</span>{{/if}}
+  </footer>
+</main>
 </body>
-<script type="text/javascript" src="{{pluResPath}}script/g2plot.min.js"></script>
-<script>
-  const { Pie } = G2Plot
-  const data = JSON.parse(`{{@ group_by}}`)
-  const piePlot = new Pie('chartContainer', {
-    renderer: 'svg',
-    animation: false,
-    data: data,
-    appendPadding: 20,
-    angleField: 'num',
-    colorField: 'name',
-    radius: 1,
-    innerRadius: 0.7,
-    color: JSON.parse(`{{@ color}}`),
-    label: {
-      type: 'inner',
-      offset: '-50%',
-      autoRotate: false,
-      style: {
-        textAlign: 'center',
-        fontFamily: 'tttgbnumber',
-        'fontSize': 48
-      },
-      formatter: ({ percent }) => {
-        percent = (percent * 100).toFixed(0)
-        return `${percent}%`
-      }
-    },
-    statistic: {
-      title: {
-        offsetY: -18,
-        content: '总计',
-        style: {
-          fontFamily: 'tttgbnumber',
-          'fontSize': 64
-        }
-      },
-      content: {
-        offsetY: -10,
-        style: {
-          fontFamily: 'tttgbnumber',
-          'fontSize': 96
-        }
-      }
-    },
-    legend: false
-  })
-  piePlot.render()
-</script>
-<script type="text/javascript" src="{{pluResPath}}script/g2plot.min.js"></script>
-<script>
-  const { DualAxes } = G2Plot
-  const daus = JSON.parse(`{{@ daus}}`)
-  const fontstyle = {
-    fontFamily: 'tttgbnumber',
-    fontSize: 14,
-    fontWeight: 300,
-  }
-  for (const ty of ['coldata', 'linedata']) {
-    const dualPlot = new DualAxes(`chartContainer-${ty}`, {
-      animation: false,
-      data: daus[ty],
-      xField: 'time',
-      yField: ['linecount', 'count'],
-      meta: {
-        time: {
-          alias: '日期',
-          formatter: (v) => v.slice(5)
-        }
-      },
-      xAxis: {
-        label: {
-          style: {
-            fill: 'black',
-            ...fontstyle
-          }
-        }
-      },
-      yAxis: {
-        linecount: {
-          label: {
-            style: fontstyle
-          }
-        },
-        count: {
-          label: {
-            style: fontstyle
-          }
-        }
-      },
-      geometryOptions: [
-        {
-          geometry: 'column',
-          isGroup: true,
-          seriesField: 'linename',
-          columnWidthRatio: 0.5,
-          color: ['#877c74', '#92928b'],
-          label: {
-            position: 'top',
-            visible: true,
-            offsetY: -10,
-            style: {
-              fontFamily: 'ruizizhenyan',
-              fontSize: 16,
-              fill: 'white',
-              fontWeight: 600,
-              stroke: '#626681',
-              lineWidth: 4,
-            }
-          }
-        },
-        {
-          geometry: 'line',
-          seriesField: 'name',
-          label: {
-            visible: true,
-            offsetY: -10,
-            style: {
-              fontFamily: 'ruizizhenyan',
-              fontSize: 18,
-              fontWeight: 400,
-              fill: 'white',
-              stroke: '#626681',
-              lineWidth: 4,
-            }
-          },
-          color: ['#D44000', '#FF7A00'],
-          lineStyle: {
-            lineWidth: 4
-          }
-        }
-      ],
-      legend: {
-        position: 'top',
-        itemName: {
-          style: {
-            ...fontstyle,
-            fontSize: 16
-          }
-        },
-        offsetY: -10,
-        itemHeight: 30
-      },
-      theme: {
-        styleSheet: {
-          fontFamily: 'ruizizhenyan',
-        }
-      }
-    })
-    dualPlot.render()
-  }
-</script>
 </html>
