@@ -1,3 +1,5 @@
+import { cosRegions } from './cosRegion.js'
+
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 
 // Missing means undefined, never false/0/empty string. Every inherited value
@@ -28,11 +30,12 @@ export function configuredBotIds (config, ...extra) {
 export function botOptionDefaults () {
   return {
     toQRCode: true, toCallback: false, toBotUpload: true,
-    markdownImageConvert: false, messageLinkEscape: false,
+    markdownImageConvert: false, messageLinkEscape: false, errorLogEnabled: false, errorLogNonHttpEnabled: false,
     imageFallback: { provider: 'official', autoCleanup: true, retentionDays: 3, quotaPolicy: 'cleanup' },
-    forceSilk: true, audioErrorFallback: true, audioErrorFallbackPriority: 'file', audioCorrectFileName: true,
-    markdownReference: false, groupEvent: false, toQQUin: false, toImg: true, callStats: false, userStats: false,
-    joinNotify: false, joinNotifyMode: 'group', joinNotifyUserOpenid: ''
+    cosRegion: cosRegions.广州,
+    forceSilk: true, audioErrorFallback: true, audioErrorFallbackPriority: 'file', audioCorrectFileName: true, audioLimitSize: true,
+    markdownReference: false, markdownLocalUrlBlock: true, groupEvent: false, toQQUin: false, toImg: true, callStats: false, userStats: false, annualStats: false,
+    joinNotify: false, joinNotifyMode: 'group', joinNotifyUserOpenid: '', joinNotifyUserScope: ''
   }
 }
 
