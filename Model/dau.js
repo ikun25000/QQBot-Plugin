@@ -8,6 +8,7 @@ import schedule from 'node-schedule'
 import puppeteer from '../../../lib/puppeteer/puppeteer.js'
 import { createDauGroupChanges, dauGroupDay, dauRedisPrefix } from './dauGroupChanges.js'
 import { selectDauBackend } from './dauBackend.js'
+import { DauRedisWriter } from './dauRedis.js'
 import { getQQBotMessageUserOpenid, isKnownQQBotOpenid } from './messageIdentity.js'
 import { readOverview } from './overview.js'
 import { createDauProView } from './dauPro.js'
@@ -93,6 +94,7 @@ export default class Dau {
       return result
     }).catch(async error => {
       this._levelInboundReady = false
+      await this._redisWriter?.close().catch(() => {})
       try { await (this._scopeDb || this.db)?.close?.() } catch {}
       this._scopeDb = null
       this.db = null
@@ -123,10 +125,12 @@ export default class Dau {
         Object.assign(source, { today: this.today, yesterday: this.yesterday, tomorrow: getDauDate(1), _scopeDb: this._scopeDb, _sharedReceipts: shared })
         // No jobs or background writers on the source. Finish uncertain writes
         // and old monthly archives before copying only the native daily data.
-        await source._openBackend()
-        if (backend === 'redis' && source.deferredStore) await source.recoverRedisInbound()
-        source._archiveClosing = true
-        await source._loadArchives()
+        try {
+          await source._openBackend()
+          if (backend === 'redis' && source.deferredStore) await source.recoverRedisInbound()
+          source._archiveClosing = true
+          await source._loadArchives()
+        } finally { await source._redisWriter?.close() }
         if (!source._archiveLoaded || source._recoverArchivesUntil || source._pendingArchives.size || source._archiveJournal || source._archiveDayMarker !== source.today) {
           throw new Error('DAU 原库归档未完成，请先恢复原库或月文件后重试切换')
         }
@@ -296,7 +300,7 @@ export default class Dau {
       }
       // A failed switch can leave the requested backend's queue on disk.
       // Only the selected Level owner can settle redis-in locally. Migration
-      // from Redis first resolves all uncertain Lua writes on the source.
+      // from Redis first resolves all uncertain writes on the source.
       if (this.dauDB === 'level' && this._scopeDb && this.deferredStore.pendingRedisInboundKeys) {
         await this.recoverRedisInbound()
       }
@@ -428,7 +432,7 @@ export default class Dau {
         for (const row of saved || []) if (!this._pendingArchives.has(row.time)) this._pendingArchives.set(row.time, row)
         this._archiveLoaded = true
       }
-      // Resolve Lua receipts before sealing native sets on both restart and
+      // Resolve Redis receipts before sealing native sets on both restart and
       // rollover. Once the sets expire we cannot determine member overlap.
       // A saved snapshot may predate the recovered journal revision.
       if (this.dauDB === 'redis' && this.deferredStore?.pendingRedisInboundKeys &&
@@ -450,7 +454,7 @@ export default class Dau {
       if (this._archiveDayMarker < this.today) await this._markArchiveDay(this.today)
     } catch (error) {
       // Pending rows can predate the checkpoint, or come from a live rollover
-      // with no recovery interval. Their native zeros still need Lua receipts.
+      // with no recovery interval. Their native zeros still need Redis receipts.
       if (checkingRedis) this._pendingArchiveReadError = error
       // A failed read can hide whole days. A failed save still leaves all
       // snapshots available in memory for queries and the next retry.
@@ -1244,7 +1248,8 @@ export default class Dau {
       return true
     })
     const prefix = dauRedisPrefix(this.self_id, this.accountScope)
-    return redis.eval(`if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+    const writer = this._redisWriter ||= new DauRedisWriter(redis, this.self_id)
+    return writer.run(`if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
         redis.call('INCR', KEYS[2]); redis.call('SET', KEYS[1], ARGV[1]); return 1`,
       { keys: [prefix + marker, prefix + key], arguments: [date] })
   }
@@ -1376,7 +1381,7 @@ export default class Dau {
     const apply = async row => {
       if (this._receiptDb && await this._hasLevelReceipt(row, row.delivery)) return
       // An earlier cold Level delivery can precede a Redis Resume. Let the
-      // Redis journal restore its day, preserving any existing Lua receipt.
+      // Redis journal restore its day, preserving any existing Redis receipt.
       if (this.dauDB === 'redis') return this.deferredStore.stageRedisInbound(this.accountScope, { ...row, redis_pending: true }, { fromLevel: true })
       await this.deferredStore.recordDeferredDau(this.accountScope, row.day, row.metric, row.identity, row.memberships, row.delivery, row.level_pending)
     }
@@ -1415,7 +1420,7 @@ export default class Dau {
   }
 
   async _levelIdDay (row) {
-    // Redis backups keep the exact spelling for Lua. Level indexes private
+    // Redis backups keep the exact receipt spelling. Level indexes private
     // receipts by canonical OpenID, while group targets remain case-sensitive.
     const [target, id] = row.identity
     const user = /^[a-f\d]{32}$/i.test(target) && !row.memberships.some(([kind]) => kind.startsWith('group'))
@@ -1480,7 +1485,8 @@ export default class Dau {
     // A lost acknowledgement can span midnight. The first committed choice owns
     // this event: either native counters before archive, or the late-day journal.
     const field = JSON.stringify([metric, identity])
-    const apply = () => redis.eval(`local prior = redis.call('HGET', KEYS[1], ARGV[1])
+    const writer = this._redisWriter ||= new DauRedisWriter(redis, this.self_id)
+    const apply = () => writer.run(`local prior = redis.call('HGET', KEYS[1], ARGV[1])
         if prior then return prior end
         if ARGV[2] == 'native' then
           for i=2,3 do
@@ -1501,7 +1507,7 @@ export default class Dau {
         ...memberships.map(([kind, id]) => kind.startsWith('user') ? this._dailyUserId(id) : id)] })
     const pending = this._pendingDailyWrites ||= new Set()
     const applyOnce = async () => this._sharedReceipts && await this._hasLevelReceipt(row, row.delivery) ? 'native' : apply()
-    const work = this.deferredStore.commitRedisInbound(this.accountScope, [key, row], applyOnce, () => redis.hDel(keys[0], field))
+    const work = this.deferredStore.commitRedisInbound(this.accountScope, [key, row], applyOnce, () => writer.release(keys[0], field))
     pending.add(work)
     try { await work } finally { pending.delete(work) }
   }
@@ -1687,6 +1693,8 @@ export default class Dau {
           failed(Error('DAU 归档未完成'))
         }
       }
+      await this._redisWriter?.close().catch(failed)
+      this._redisWriter = null
       await (this._scopeDb || this.db)?.close?.()
       if (this._maintenanceClosing && this._closeFailure) throw this._closeFailure
     })().catch(error => {
