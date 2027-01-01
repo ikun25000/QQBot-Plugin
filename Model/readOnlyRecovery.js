@@ -1,8 +1,11 @@
+import { isQQBotGatewaySuccess } from './wsQuotaReader.js'
+
 // A business API failure is not evidence that the gateway forbids this account.
 // Only a valid gateway response may clear a gateway/session restriction.
 export function createReadOnlyRecovery (runtime, {
   isCurrent,
   probe,
+  onRecovered,
   log,
   timeoutMs = 5000,
   retryMs = 60000
@@ -17,7 +20,12 @@ export function createReadOnlyRecovery (runtime, {
     if (!isCurrent()) return
     const message = String(detail?.message || detail?.msg || detail || '').slice(0, 300)
     revision++
+    // A request started before this restriction must not become current
+    // again if the gateway clears it before the HTTP response arrives.
+    runtime.readOnlyRevision = (runtime.readOnlyRevision || 0) + 1
+    const entering = !runtime.readOnlyMode
     runtime.readOnlyMode = true
+    if (entering) void runtime._checkpointStats?.()
     runtime.readOnlyState = {
       source,
       code: Number(detail?.code || detail?.err_code) || 11300,
@@ -34,6 +42,19 @@ export function createReadOnlyRecovery (runtime, {
     delete runtime.readOnlyState
     lastProbeAt = -Infinity
     log('info', '网关权限复核成功，已解除只读模式并恢复命令处理')
+    onRecovered?.()
+  }
+
+  // Capture once per shared gateway request, before any retry or late joiner.
+  function captureGatewayRequest () {
+    const generation = runtime.connectionGeneration
+    const state = runtime.readOnlyState
+    if (!isCurrent() || !runtime.readOnlyMode || state?.code !== 11300) return { generation }
+    const expectedRevision = revision
+    const clearRestriction = () => {
+      if (runtime.connectionGeneration === generation && runtime.readOnlyState === state) clear(expectedRevision)
+    }
+    return { generation, clearRestriction }
   }
 
   function recover (trigger = 'message') {
@@ -57,7 +78,7 @@ export function createReadOnlyRecovery (runtime, {
       if (!isCurrent() || runtime.connectionGeneration !== generation || revision !== expectedRevision) return false
       let url
       try { url = new URL(response?.data?.url) } catch { throw new Error('网关复核响应缺少有效 WebSocket 地址') }
-      if (response.status !== 200 || !['ws:', 'wss:'].includes(url.protocol) || !url.hostname) throw new Error('网关复核响应无效')
+      if (!isQQBotGatewaySuccess(response) || !['ws:', 'wss:'].includes(url.protocol) || !url.hostname || url.hash) throw new Error('网关复核响应无效')
       clear(expectedRevision)
       return true
     }).catch(error => {
@@ -90,5 +111,5 @@ export function createReadOnlyRecovery (runtime, {
     })
   }
 
-  return { enter, recover, skipMessage, businessError }
+  return { enter, recover, captureGatewayRequest, skipMessage, businessError }
 }
