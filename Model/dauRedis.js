@@ -8,6 +8,56 @@ function validCount (value) {
   return value === null || (/^(0|[1-9]\d*)$/.test(value) && Number(value) < Number.MAX_SAFE_INTEGER)
 }
 
+// TRSS 3.1.4 implements Redis on one SQLite connection. Its multi() commits
+// successful commands even if another command fails, and has no WATCH. Use
+// the driver's synchronous transaction and statements so a receipt, both
+// counters and all memberships either commit together or roll back together.
+async function sqliteCommit (client, { keys, arguments: args }) {
+  const engine = client._engine
+  if (!engine?.runInTx || !engine.ensureType || !engine.liveMeta || !Number.isInteger(client._db)) {
+    throw unsupported('TRSS 内置 SQLite 驱动不支持 DAU 原子事务')
+  }
+  // MULTI may suspend between commands. Never join its open transaction.
+  while (engine._multiLockPromise) await engine._multiLockPromise
+  if (!client.isReady || engine.closed || engine.txDepth !== 0) throw Error('TRSS SQLite 暂不可写，保留待办重试')
+  const db = client._db, sql = engine.stmts
+  const [receipt, total, subtotal, ...sets] = keys
+  const [field, mode, ...members] = args
+  const inbound = subtotal !== undefined
+  return engine.runInTx(() => {
+    const now = Date.now()
+    if (inbound) {
+      engine.ensureType(db, receipt, 'hash', true, now)
+      const prior = sql.hGet.get(db, receipt, field)
+      if (prior) return prior.v
+    } else if (engine.liveMeta(db, receipt, now)) return 0
+
+    if (!inbound || mode === 'native') {
+      for (const key of inbound ? [total, subtotal] : [total]) {
+        const meta = engine.ensureType(db, key, 'string', true, now)
+        const count = meta ? sql.getStr.get(db, key)?.v : null
+        if (!validCount(count)) throw Error('invalid DAU count')
+        sql.upsertStr.run(db, key, String(Number(count) + 1))
+      }
+      for (const [i, key] of sets.entries()) {
+        engine.ensureType(db, key, 'set', true, now)
+        sql.sInsert.run(db, key, members[i])
+      }
+    }
+    if (inbound) {
+      sql.hUpsert.run(db, receipt, field, mode)
+      return mode
+    }
+    sql.upsertMeta.run(db, receipt, 'string', null)
+    sql.upsertStr.run(db, receipt, field)
+    return 1
+  })
+}
+
+function unsupported (reason) {
+  return Object.assign(Error(`${reason}，保留待办重试`), { code: 'DAU_UNSUPPORTED' })
+}
+
 async function commit (client, keys, args) {
   const [receipt, total, subtotal, ...sets] = keys
   const [field, mode, ...members] = args
@@ -58,6 +108,7 @@ export class DauRedisWriter {
   }
 
   async run (script, options) {
+    if (this.client.isSqlite === true) return sqliteCommit(this.client, options)
     if (!this.transactions && typeof this.client.eval === 'function') {
       try { return await this.client.eval(script, options) } catch (error) {
         if (!scriptUnavailable(error)) throw error
@@ -80,12 +131,16 @@ export class DauRedisWriter {
       try {
         if (!this.connection?.isReady) {
           await this.disconnect()
+          if (this.retryAfter > Date.now()) throw unsupported('Redis 不支持独立 DAU 事务')
           const client = this.client.duplicate?.({ disableOfflineQueue: true, pingInterval: 0,
             socket: { ...this.client.options?.socket, reconnectStrategy: false, connectTimeout: 5000 } })
-          if (!client || client === this.client || !client.watch || !client.sendCommand) {
-            throw Error('Redis 不支持独立 DAU 事务，保留待办重试')
+          // Some adapters count a new client as open as soon as duplicate()
+          // returns. Take ownership before probing, never close the shared one.
+          if (client && client !== this.client) this.connection = client
+          if (!this.connection || ['watch', 'unwatch', 'sendCommand', 'on', 'connect'].some(k => typeof client[k] !== 'function')) {
+            this.retryAfter = Date.now() + 30000
+            throw unsupported('Redis 不支持独立 DAU 事务')
           }
-          this.connection = client
           client.on('error', () => {}) // Pending commands reject on disconnect.
           await client.connect()
         }
@@ -102,7 +157,11 @@ export class DauRedisWriter {
   async disconnect () {
     const client = this.connection
     this.connection = null
-    if (client?.isOpen) await (client.destroy ? client.destroy() : client.disconnect())
+    if (client && client.isOpen !== false) {
+      if (client.destroy) await client.destroy()
+      else if (client.disconnect) await client.disconnect()
+      else await client.quit?.()
+    }
   }
 
   async close () {
