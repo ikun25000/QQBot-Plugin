@@ -157,28 +157,41 @@ function endpoint (options) {
 // An injected adapter with no connection metadata is only identifiable in
 // this process. Never let a different adapter resume that transaction.
 const adapterIds = new WeakMap()
-function redisTarget (options) {
+async function redisTarget (options) {
   const env = options.env || process.env
   const url = env.QQBOT_BACKUP_REDIS_URL
+  const path = env.QQBOT_BACKUP_SQLITE_PATH, db = env.QQBOT_BACKUP_SQLITE_DB
+  const shared = options.maintenanceRedis || options.live?.redis
+  const adapter = options.client
+  const sqlite = shared?.isSqlite ? shared : adapter?.isSqlite ? adapter : null
+  if (sqlite || path !== undefined || db !== undefined) {
+    check(!url && env.QQBOT_BACKUP_REDIS !== 'none' &&
+      (sqlite ? path === undefined && db === undefined && !(shared && adapter) : !shared && !adapter && !options.live), 'SQLite Redis 参数冲突，请勿混用框架连接、外部 Redis 和停机路径')
+    const { sqliteTarget } = await import('./sqliteRedisBackup.js')
+    return sqliteTarget(resolve(options.root || process.cwd()), [...fullBackupRoots, home], sqlite, path, db)
+  }
   if (env.QQBOT_BACKUP_REDIS === 'none') {
     check(!url, 'Redis 参数冲突')
     return { id: 'none' }
   }
-  const shared = !url && (options.maintenanceRedis || options.live?.redis)
-  const adapter = options.client
   if (!url && !shared && !adapter) return {}
   try {
     if (adapter && !url && !adapter.options) {
       if (!adapterIds.has(adapter)) adapterIds.set(adapter, hash().update(randomUUID()).digest('hex'))
       return { id: adapterIds.get(adapter), adapter }
     }
-    return { url, shared, adapter, ...endpoint(url ? { url } : (adapter || shared).options) }
+    return { url, shared: !url && shared, adapter, ...endpoint(url ? { url } : (adapter || shared).options) }
   } catch { check(false, '无法确认 Redis 地址和库号，请核对框架配置') }
 }
 
-async function connectRedis (ctx, options, expected) {
-  const target = redisTarget(options)
-  check(target.id, '请通过 QQBOT_BACKUP_REDIS_URL 指定框架实际使用的 Redis 库，纯本地安装请查阅文档')
+function compatible (summary, target) {
+  check((summary.version >= 3) === !!target.sqlite, '归档与目标 Redis 驱动不一致，SQLite Redis 和外部 Redis 归档不能混用')
+  if (target.id) check(summary.redis === (target.id !== 'none'), '归档与目标 Redis 模式不一致，请核对选库')
+}
+
+async function connectRedis (ctx, options, expected, writable = false, summary) {
+  const target = await redisTarget(options)
+  check(target.id, '请指定 QQBOT_BACKUP_REDIS_URL 或 QQBOT_BACKUP_SQLITE_PATH 和 QQBOT_BACKUP_SQLITE_DB，纯本地安装请查阅文档')
   // Pre-maintenance CLI journals hashed URL host + pathname. Only accept that
   // legacy encoding for the explicit URL, never the old adapter placeholder.
   let legacy
@@ -188,8 +201,13 @@ async function connectRedis (ctx, options, expected) {
     if (address !== 'test' && !url.searchParams.has('db')) legacy = hash().update(address).digest('hex')
   }
   check(!expected || expected === target.id || expected === legacy, 'Redis 目标库已变化，请核对原地址和库号')
+  if (summary) compatible(summary, target)
   ctx.redisId = expected || target.id
-  if (target.id !== 'none') ctx.client = target.adapter || await redisClient(target)
+  ctx.sqlite = !!target.sqlite
+  if (target.sqlite) {
+    const { openSqliteRedis } = await import('./sqliteRedisBackup.js')
+    ctx.client = await openSqliteRedis(target, writable, isFullBackupRedisKey)
+  } else if (target.id !== 'none') ctx.client = target.adapter || await redisClient(target)
 }
 
 // Redis 5+ DUMP/RESTORE preserves hashes, sets, binary data and server-side
@@ -359,8 +377,9 @@ const codecs = {
   gzip: [zlib.createGzip, zlib.createGunzip],
   zstd: [zlib.createZstdCompress, zlib.createZstdDecompress]
 }
-// Older readers must reject a reduced archive, or they would remove the
-// recipient's history when replacing the user database.
+// Old readers must reject both reduced archives and SQLite records. Never
+// let an old RESTORE implementation consume SQLite values as binary DUMP.
+const archiveVersion = prefix => prefix[3] - 48
 const magic = (codec, v = 1) => Buffer.from(`QBF${v}${codec === 'gzip' ? 'G' : 'Z'}`)
 const output = path => createWriteStream(path, { flags: 'wx', mode })
 
@@ -438,12 +457,13 @@ async function instance (home) {
 }
 
 function metadata (h, codec, v) {
-  check(h.format === format && h.version === v && h.codec === codec && typeof h.redis === 'boolean' &&
+  check([1, 2, 3, 4].includes(v) && h.format === format && h.version === v && h.codec === codec && typeof h.redis === 'boolean' &&
+    (v >= 3 ? h.redis && h.redisFormat === 'sqlite-v1' : h.redisFormat === undefined) &&
     validSize(h.entries) && validSize(h.bytes) && typeof h.createdAt === 'string' && new Date(h.createdAt).toISOString() === h.createdAt,
   '归档类型、版本或摘要无效')
   if (v === 1 && !h.manifest) return
   const m = h.manifest
-  check(m && m.range === (v === 2 ? 'no-history' : 'all') && /^[a-f0-9-]{36}$/.test(m.instance) && Array.isArray(m.accounts))
+  check(m && m.range === (v % 2 === 0 ? 'no-history' : 'all') && /^[a-f0-9-]{36}$/.test(m.instance) && Array.isArray(m.accounts))
   const accounts = m.accounts.map(({ selfId, appid, sandbox }) => {
     check(typeof selfId === 'string' && typeof appid === 'string' && /^\d{1,20}$/.test(selfId) && /^\d{1,20}$/.test(appid) && [true, false, null].includes(sandbox))
     return { selfId, appid, sandbox }
@@ -453,15 +473,18 @@ function metadata (h, codec, v) {
 
 const redisSignature = data => hash().update(data).digest('hex')
 const redisChanged = 'Redis 业务数据正在变化，请稍后重试'
-function compareRedis (before) {
+function compareRedis (before, tolerance = 2) {
   const remaining = new Map(before)
   return {
     observe (key, expires, data) {
       const original = remaining.get(key)
-      check(original && Math.abs(expires - original.expires) <= 2 && redisSignature(data) === original.digest, redisChanged)
+      check(original && Math.abs(expires - original.expires) <= tolerance && redisSignature(data) === original.digest, redisChanged)
       remaining.delete(key)
     },
-    finish () { check(!remaining.size, redisChanged) }
+    finish (now) {
+      // An absolute deadline can pass between staging and BEGIN IMMEDIATE.
+      for (const { expires } of remaining.values()) check(now && expires && expires <= now, redisChanged)
+    }
   }
 }
 
@@ -513,7 +536,9 @@ async function create (ctx, rows) {
   const accounts = await accountRows(await fs.readFile(join(ctx.root, config), 'utf8'))
   const manifest = { range: ctx.range, instance: await instance(ctx.home), accounts }
   if (ctx.live) check(accounts.length && ctx.live.allowed(accounts), '快照账号与已授权范围不一致')
-  const header = { format, version: ctx.range === 'all' ? 1 : 2, codec, createdAt, entries: rows.length, bytes, redis: !!ctx.client, manifest }
+  const version = (ctx.range === 'all' ? 1 : 2) + (ctx.sqlite ? 2 : 0)
+  const header = { format, version, codec, createdAt, entries: rows.length, bytes, redis: !!ctx.client, manifest }
+  if (ctx.sqlite) header.redisFormat = 'sqlite-v1'
   const name = `QQBot-full-${createdAt.replace(/[-:.]/g, '')}-${randomUUID().slice(0, 8)}.qbf`
   const path = join(ctx.full, name), temp = path + '.part'
   await space(ctx, ctx.full, Math.ceil(bytes * 1.02) + rows.length * 1024)
@@ -561,6 +586,7 @@ async function saveFile (path, work) {
 async function decode (ctx, reader, codec, stage, v) {
   const h = await reader.frame()
   const manifest = metadata(h, codec, v)
+  if (stage || ctx.plan) compatible(h, ctx)
   if (stage) check(!h.redis || ctx.client, '该备份依赖 Redis，无法按纯本地模式还原')
   const entries = new Map(), costs = new Map()
   let bytes = 0, files = 0, localConfig
@@ -605,9 +631,11 @@ async function decode (ctx, reader, codec, stage, v) {
   }
   check(entries.get(config)?.size && bytes === h.bytes)
   const selectors = selectorsFor(entries.values())
+  const sqlite = v >= 3 && await import('./sqliteRedisBackup.js')
   let redisBytes = 0
   const consume = async write => {
     const count = await readRedis(reader, async (key, expires, data) => {
+      if (sqlite) sqlite.decodeSqliteRecord(key, data)
       const head = frame({ key, expires, size: data.length })
       redisBytes += head.length + data.length + 32
       if (write) {
@@ -632,7 +660,7 @@ async function decode (ctx, reader, codec, stage, v) {
       }
     }
   }
-  return { version: v, codec, createdAt: h.createdAt, files, bytes, redis: h.redis, redisKeys, redisBytes, costs, manifest }
+  return { version: v, codec, createdAt: h.createdAt, files, bytes, redis: h.redis, ...(sqlite && { redisFormat: h.redisFormat }), redisKeys, redisBytes, costs, manifest }
 }
 
 async function inspect (ctx, path, stage) {
@@ -644,7 +672,7 @@ async function inspect (ctx, path, stage) {
     await handle.read(prefix, 0, 5, 0)
     await handle.read(trailer, 0, 32, file.size - 32)
   } finally { await handle.close() }
-  const v = prefix[3] === 50 ? 2 : 1
+  const v = archiveVersion(prefix)
   const codec = Object.keys(codecs).find(c => magic(c, v).equals(prefix))
   check(codec, '归档标识或版本不兼容')
   check(codecs[codec][1], '当前 Node.js 缺少 Zstd 解压支持，不能读取此归档')
@@ -674,7 +702,7 @@ async function peek (path, size) {
   const file = await fs.open(path, 'r')
   const prefix = Buffer.alloc(5)
   try { await file.read(prefix, 0, 5, 0) } finally { await file.close() }
-  const v = prefix[3] === 50 ? 2 : 1
+  const v = archiveVersion(prefix)
   const codec = Object.keys(codecs).find(c => magic(c, v).equals(prefix))
   if (!codec || !codecs[codec][1]) return
   const input = createReadStream(path, { start: 5, end: Math.min(size - 33, maxFrame * 2) })
@@ -748,8 +776,12 @@ async function fromRedisFile (file, consume) {
   } finally { input.destroy() }
 }
 
-async function replaceRedis (client, file, expected, signal) {
+async function replaceRedis (client, file, expected, signal, previous) {
   check(client && (await fs.lstat(file)).isFile() && await fingerprint(file) === expected, 'Redis 暂存数据校验失败')
+  if (client.sqliteFile) {
+    await client.beforeWrite()
+    return client.replace(consume => fromRedisFile(file, consume), signal, previous && compareRedis(previous, 0))
+  }
   await fromRedisFile(file)
   await client.beforeWrite()
   // SCAN is not a snapshot. Finish the iteration before removing any key.
@@ -790,7 +822,7 @@ async function recover (ctx, state) {
       else check(await stat(live), '原始目录与回退目录均缺失')
       await sync(dirname(live))
     }
-    if (state.phase === 'redis') {
+    if (state.phase === 'redis' && !(ctx.sqlite && ctx.client.unchanged)) {
       try { await replaceRedis(ctx.client, tx.previous, state.previousDigest) } catch (error) {
         if (error instanceof BackupError) throw error
         throw new BackupError('Redis 回退未完成，请检查原库连接、权限和暂存文件')
@@ -824,7 +856,7 @@ async function recoverPending (ctx, options, argv) {
   if (phase === 'redis') {
     check(/^[a-f0-9]{64}$/.test(state.redisId) && /^[a-f0-9]{64}$/.test(state.previousDigest), 'Redis 回退标识或摘要无效')
     ctx.legacyJournal = state.redisIdentityVersion === undefined
-    await connectRedis(ctx, options, state.redisId)
+    await connectRedis(ctx, options, state.redisId, true)
   }
   const committed = await recover(ctx, state)
   const result = { name, recovered: true, restored: committed, retryRestore: !committed }
@@ -845,7 +877,7 @@ export async function recoverFullBackup (options = {}) {
       try { await ctx.client?.close() } finally { await unlock() }
     }
   } catch (error) {
-    const reason = error instanceof BackupError ? error.message : '请核对还原日志、磁盘权限和原 Redis 库'
+    const reason = error.code === 'QQBOT_FULL_BACKUP' ? error.message : '请核对还原日志、磁盘权限和原 Redis 库'
     throw new BackupError(`启动前还原恢复失败，请保持停机。${reason}`)
   }
 }
@@ -861,6 +893,7 @@ async function prepare (ctx, tx, summary, estimate) {
     volumes.set(dev, volume)
   }
   await add(ctx.home, summary.redisBytes)
+  if (ctx.sqlite) await add(ctx.client.sqliteFile, 2 * (summary.redisBytes + (estimate?.redisBytes || 0)))
   if (estimate) {
     await add(ctx.home, estimate.redisBytes)
     await add(ctx.full || ctx.home, estimate.safetyBytes)
@@ -912,8 +945,7 @@ async function inspectMaintenance (ctx, path, online) {
   return { summary, rows, before, estimate, stamp }
 }
 
-async function restore (ctx, name, path, maintenance) {
-  const summary = maintenance?.summary || await inspect(ctx, path)
+async function restore (ctx, name, path, summary, maintenance) {
   const rows = maintenance?.rows || await inventory(ctx.root)
   if (maintenance) {
     ctx.progress('创建还原前安全备份', 0, 0)
@@ -927,6 +959,7 @@ async function restore (ctx, name, path, maintenance) {
   } else if (!ctx.client) await localOnly(rows, join(ctx.root, config))
   const state = restoreState(ctx, name, summary, rows)
   const tx = transaction(ctx, state)
+  const previous = ctx.sqlite && (maintenance?.before || new Map())
   await prepare(ctx, tx, summary)
   await record(ctx, state, 'stage')
   try {
@@ -942,8 +975,9 @@ async function restore (ctx, name, path, maintenance) {
       await ctx.client.beforeWrite()
       await pipeline(redisRecords(ctx.client), output(tx.previous), { signal: ctx.signal })
       await sync(tx.previous)
-      const comparison = maintenance && compareRedis(maintenance.before)
-      await fromRedisFile(tx.previous, comparison?.observe)
+      const comparison = maintenance && compareRedis(maintenance.before, ctx.sqlite ? 0 : 2)
+      const observe = comparison?.observe || (previous ? (key, expires, data) => previous.set(key, { expires, digest: redisSignature(data) }) : undefined)
+      await fromRedisFile(tx.previous, observe)
       comparison?.finish()
       state.previousDigest = await fingerprint(tx.previous)
       state.incomingDigest = await fingerprint(tx.incoming)
@@ -971,7 +1005,7 @@ async function restore (ctx, name, path, maintenance) {
     if (ctx.client) {
       ctx.progress('还原 Redis 业务数据', 0, 0)
       await record(ctx, state, 'redis')
-      await replaceRedis(ctx.client, tx.incoming, state.incomingDigest, ctx.signal)
+      await replaceRedis(ctx.client, tx.incoming, state.incomingDigest, ctx.signal, previous)
     }
     ctx.signal?.throwIfAborted()
     await record(ctx, state, 'done')
@@ -1055,7 +1089,7 @@ export async function preflightMaintenance (ticket, options = {}) {
       return { ready: true, ticket, name: ctx.plan.name, ...summary, estimate }
     } finally { await ctx.client?.close() }
   } catch (error) {
-    if (error instanceof BackupError) throw error
+    if (error.code === 'QQBOT_FULL_BACKUP') throw error
     throw new BackupError('维护预检失败，请核对任务、归档、配置、磁盘和 Redis 权限')
   }
 }
@@ -1099,17 +1133,20 @@ export async function runFullBackup (argv, options = {}) {
       check(summary.sha256 === confirm && summary.manifest?.accounts?.length && ctx.live?.allowed([...accounts, ...summary.manifest.accounts]), '文件或授权范围已变化，请重新预览')
       ctx.check()
       const ticket = randomUUID().replaceAll('-', '')
-      const redisId = redisTarget(options).id
+      const target = await redisTarget(options)
+      compatible(summary, target)
+      const redisId = target.id
       await fs.writeFile(ticketFile(ctx, ticket), JSON.stringify({ name, sha256: confirm, accounts, configDigest, redisId, expires: Date.now() + 86400000 }), { flag: 'wx', mode, flush: true })
       await sync(ctx.home)
       return { ticket, command: `node ${maintenancePath} apply ${ticket} --confirm` }
     }
     const path = command === 'restore' ? await locate(root, name) : null
-    await connectRedis(ctx, options, ctx.plan?.redisId)
+    const direct = path && !ctx.plan ? await inspect(ctx, path) : null
+    await connectRedis(ctx, options, ctx.plan?.redisId, !!path, direct)
     ctx.full = await folder(root, `${home}/full`, true)
     if (command === 'restore') {
       const maintenance = ctx.plan && await inspectMaintenance(ctx, path, false)
-      return await restore(ctx, name, path, maintenance)
+      return await restore(ctx, name, path, maintenance?.summary || direct, maintenance)
     }
     await folder(root, `${home}/import/full`, true)
     for (const file of await fs.readdir(ctx.full)) {
