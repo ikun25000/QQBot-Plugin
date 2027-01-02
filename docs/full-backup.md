@@ -12,7 +12,16 @@
 
 两种 `.qbf` 文件都含凭据且未加密，请加密保管，勿在聊天中转发。备份期间请勿切换数据库或迁移目录。
 
-包含 Redis 数据时，备份和还原预检在独立连接上用 `MULTI`、`TIME`、`PTTL`、`DUMP`、`EXEC` 读取原始数据和绝对过期时间，无需 Redis `EVAL` 权限。还原仍使用 `RESTORE`。原有 `.qbf` 备份可继续使用。若读取失败，请检查对应命令权限，避免跳过 Redis 数据。
+### Redis 数据范围与兼容性
+
+在线操作自动识别 TRSS 当前使用的驱动。两种驱动都只备份和替换**目标逻辑库中 QQBot 的 DAU 业务键**，包括作用域选库记录及旧版统计键。其他逻辑库、框架统计和其他插件的键保持不变。过期时间按原来的绝对时间保存，已到期的数据不会因还原而续期。
+
+| 框架驱动 | 归档版本（全部 / 排除历史） | 运行要求 |
+| --- | --- | --- |
+| TRSS 内置 SQLite Redis | QBF3 / QBF4 | 使用支持 `node:sqlite` 的 Node.js，推荐 24 LTS。数据库必须是已存在的独立普通文件，位于插件备份范围和归档目录之外。内存库 `:memory:`、链接和不兼容的表结构会被拒绝。 |
+| 外部 Redis | QBF1 / QBF2 | 仍用独立连接执行 `MULTI`、`TIME`、`PTTL`、`DUMP`、`EXEC` 和 `RESTORE`，无需 `EVAL` 权限。原有外部 Redis 包继续适用。 |
+
+内置驱动通过独立 SQLite 连接读取字符串、哈希、列表、集合和有序集合。还原在一个事务内替换业务键，无需开启 TRSS 的 RESP2 监听，也不会打包或覆盖整个 SQLite 文件。**两种驱动的归档不能交叉还原**，纯本地包也不能直接还原到 SQLite Redis。跨机器还原请先确认目标使用相同驱动，并升级到支持该归档版本的插件。
 
 ## 全量还原
 
@@ -31,3 +40,25 @@
 - 等待任务结束后完整重启框架。维护模式随旧进程结束，新进程按磁盘配置加载。重启不会再次执行已提交的还原。
 - **退出维护后仅主人可查。** 在官方 QQBot 好友私聊发送 `#QQBot其他菜单 2`，点击「维护查看」，也可直接发送 `#QQBot维护查看`。菜单显示最近一次维护摘要和记录时间，点「维护模式详情」可查看结果和错误。三个查询命令及别名 `#QQBot还原状态`、`#QQBot还原进度` 均不向查看员开放。所有查询均为只读。
 - 若意外中断，下次启动会先检查还原日志，回退未提交的更改或完成清理。若磁盘故障或 Redis 不可用导致无法核实数据，插件会暂缓加载 QQBot。请从框架日志或其他适配器的主人好友私聊中用 `#qqbot维护模式详情` 核对错误，排除故障后重启。保留原包、日志与暂存文件，不要删除 `LOCK`、WAL 或 SHM。
+- SQLite Redis 维护任务和回退日志会核对目标文件身份、路径及逻辑库号。任务期间不要移动、替换数据库或切换库号。若启动时提示目标库变化，请保持停机并核对原库，避免用空库或另一个同名文件回退。
+
+## 停机命令行（可选）
+
+完全停止框架及其他写入进程后，在 TRSS 根目录执行。以下示例使用内置 SQLite Redis，请将路径和库号都改为框架实际使用的值。相对路径从框架根目录解析，也可指定绝对路径。命令不会自动猜测或初始化数据库。
+
+```bash
+export QQBOT_BACKUP_SQLITE_PATH='data/db/redis.sqlite'
+export QQBOT_BACKUP_SQLITE_DB='0'
+node plugins/QQBot-Plugin/Model/fullBackup.js create
+node plugins/QQBot-Plugin/Model/fullBackup.js list
+node plugins/QQBot-Plugin/Model/fullBackup.js verify 文件名.qbf
+```
+
+`create --no-history` 可排除聊天记录。`list` 和 `verify` 无需连接数据库。直接还原会覆盖配置和业务数据，请先执行 `create` 留下安全备份，核对待还原文件后再执行以下命令。
+
+```bash
+node plugins/QQBot-Plugin/Model/fullBackup.js restore 文件名.qbf --confirm
+unset QQBOT_BACKUP_SQLITE_PATH QQBOT_BACKUP_SQLITE_DB
+```
+
+外部 Redis 仍使用 `QQBOT_BACKUP_REDIS_URL` 指定原连接和库号。仅在确认完全没有 Redis 业务数据、配置使用本地 DAU 且无 Redis 选库标记时，才可使用 `QQBOT_BACKUP_REDIS=none`。三种方式互斥。请勿把停机用的 SQLite 环境变量带入在线框架。中断后如需用命令行恢复，请保持原路径和库号并重跑原还原命令，先核对回退或清理结果，再决定是否重新还原。
