@@ -227,10 +227,12 @@ export default class Dau {
               const key = `${prefix}active_${kind}:${day}`
               let cursor = '0'
               do {
-                const page = redis.sScan ? await redis.sScan(key, cursor, { COUNT: 512 })
+                // TRSS SQLite SSCAN sorts and slices the entire set on every
+                // call. Normalizing in place would move its offset mid-scan.
+                const page = redis.sScan && !redis.isSqlite ? await redis.sScan(key, cursor, { COUNT: 512 })
                   : { cursor: 0, members: await redis.sMembers(key) }
                 cursor = page.cursor
-                let batch
+                let batch, queued = 0
                 for (const id of page.members) {
                   const canonical = this._dailyUserId(id)
                   if (canonical === id) continue
@@ -238,6 +240,7 @@ export default class Dau {
                   // Adding first preserves both membership and any existing TTL.
                   batch.sAdd(key, canonical)
                   batch.sRem(key, id)
+                  if (++queued % 512 === 0) { await batch.exec(); batch = null }
                 }
                 if (batch) await batch.exec()
               } while (cursor != 0)
@@ -1528,7 +1531,12 @@ export default class Dau {
           if (!row) continue
           if (this.dauDB === 'level') await this._commitLevelInbound(key)
           else await this._commitRedisInbound([key, row], { archiving })
-        } catch (error) { failure ||= error }
+        } catch (error) {
+          // A missing driver capability affects every row. Keep the journal
+          // untouched and try the driver once on the next recovery pass.
+          if (error.code === 'DAU_UNSUPPORTED') throw error
+          failure ||= error
+        }
       }
       cursor = keys.length === 128 ? keys.at(-1) : undefined
     } while (cursor)
