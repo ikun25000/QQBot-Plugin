@@ -57,7 +57,12 @@ LevelDB 与 Redis 均按当天不同 OpenID 分别统计新增和删除。好友
 
 `config/QQBot.yaml` 中的 `dauDB` 可设为 `level`、`redis` 或 `false`。LevelDB 使用本地缓存和磁盘，Redis 模式的部分指标依赖本地数据。设为 `false` 可关闭每日发言用户和群的 DAU 统计。
 
-Redis 模式无需打开框架的 JavaScript `eval`。上行和下行回执优先使用 Redis Lua。客户端缺少 `eval()`、服务器禁用 `EVAL` 或明确拒绝脚本权限时，该账号自动使用同一库的独立连接，通过 `WATCH`、`MULTI`、`EXEC` 和 `UNWATCH` 完成计数和去重。无需修改配置或迁移旧数据。
+`dauDB: redis` 跟随 TRSS 的 `config/config/redis.yaml`。`security.yaml` 的 `disable_eval` 和 `disable_exec` 只控制 JavaScript 和框架命令执行，均可保留原设置。
+
+- TRSS 3.1.4 默认使用 `driver: sqlite`。看到 `7.2.0-node-sqlite` 表示框架使用内置 SQLite。上行和下行回执与对应计数在当前库中一起提交，写入失败时一起回滚。无需启动外部服务或打开 `listen`。
+- 外部服务使用 `driver: redis`。插件优先使用 Redis Lua。客户端缺少 `eval()`、服务器禁用 `EVAL` 或明确拒绝脚本权限时，该账号自动使用同一库的独立连接，通过 `WATCH`、`MULTI`、`EXEC` 和 `UNWATCH` 完成计数和去重。
+
+旧版曾出现“Redis 不支持独立 DAU 事务”并伴随逻辑客户端数持续增加。保留当前缓存库、库号和 `db/wsConfig/`，更新插件后完整重启框架。内置驱动的逻辑客户端计数会随进程重新初始化。插件会按原回执补记待办，积压较多时请等待恢复后再核对当天与跨日统计。不要为了消除报错直接切换驱动，SQLite 新写入的数据不会自动同步回外部 Redis。
 
 遇到网络超时或提交结果不明，插件会保留待办，重试时先核对原回执。若事务也不可用，请核对 Redis 连接及命令权限，保留本地 WS 记录和原 Redis 库。恢复后可用 `#QQBotDAU` 核对补记结果。
 
